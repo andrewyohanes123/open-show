@@ -1,116 +1,181 @@
 # OpenShow
 
-Aplikasi presentasi ibadah: lagu, ayat Alkitab, media, dan presentasi, dari jadwal sampai ke layar jemaat. Ditulis dengan Rust dan GPUI Kit.
+A presentation app for worship services. It takes songs, Bible verses, media and slides from your schedule to the congregation's screens. Runs on Windows and Linux, written in Rust with GPUI Kit.
 
-## Memasang
+![The main window in light mode, with a carol live over a moving background](docs/light.webp)
 
-Unduh dari halaman [Releases](https://github.com/andrewyohanes123/open-show/releases).
+<details>
+<summary>Dark mode and the slide editor</summary>
 
-- **Windows 10/11 (64-bit)**: jalankan `OpenShow-…-setup.exe`, atau ekstrak `…-windows-x86_64.zip` dan buka `bin\OpenShow.exe`. GStreamer sudah termasuk. Berkasnya tidak ditandatangani, jadi SmartScreen bisa memperingatkan: pilih *More info → Run anyway*.
-- **Linux (x86_64, glibc 2.35 atau lebih baru)**: ekstrak `…-linux-x86_64.tar.gz` lalu jalankan `./install.sh`. Aplikasi dipasang ke `~/.local` dan muncul di menu. Untuk mencopotnya: `./install.sh --remove`. Pustaka Anda tidak ikut terhapus.
+![The main window in dark mode](docs/dark.webp)
+![The slide editor with a text box and a shape](docs/editor.webp)
 
-Saat pertama dijalankan, pustaka awal disalin ke `~/.local/share/openshow/` (Linux) atau `%LOCALAPPDATA%\OpenShow\` (Windows). Isinya Alkitab KJV dan 270 himne domain publik berbahasa Inggris. Untuk memakai folder lain, isi variabel `OPENSHOW_DATA_DIR`.
+</details>
 
-Program pendukung di Linux (nama paket Arch):
+- **Schedule, preview and live** side by side, with a separate output for each screen: audience, stage or off.
+- **Songs** with search by title, number or words, and an editor with alignment, indents, tab stops and a ruler.
+- **Bible verses** in one or two translations at a time.
+- **Presentations** with text boxes, pictures and shapes on a canvas you can zoom, and PowerPoint import.
+- **Themes** with moving backgrounds. Make your own from any picture or video.
+- **EasyWorship's keyboard shortcuts**, which you can change.
+- **Light and dark mode**, or the same as the computer.
 
-| Paket | Dipakai untuk |
+## Install
+
+Download from the [Releases](https://github.com/andrewyohanes123/open-show/releases) page.
+
+- **Windows 10 and 11 (64-bit):** run `OpenShow-…-setup.exe`, or unpack `…-windows-x86_64.zip` and open `bin\OpenShow.exe`. GStreamer is included. The files are not signed, so SmartScreen may warn you: choose *More info → Run anyway*.
+- **Linux (x86_64, glibc 2.35 or newer):** unpack `…-linux-x86_64.tar.gz` and run `./install.sh`. This installs into `~/.local` and adds OpenShow to the menu. `./install.sh --remove` takes it out again and keeps your library.
+
+On the first start OpenShow creates a library in `%LOCALAPPDATA%\OpenShow\` (Windows) or `~/.local/share/openshow/` (Linux). It holds the King James Version and 270 public-domain hymns in English. Set `OPENSHOW_DATA_DIR` to use another folder.
+
+On Linux, some features need other programs (package names from Arch):
+
+| Package | Used for |
 |---|---|
-| `gstreamer`, `gst-plugins-base` | Wajib, juga saat membangun aplikasi |
-| `gst-plugins-good`, `gst-libav` | Memutar video dan suara (MP4, MKV, H.264, AAC, …) |
-| `libreoffice-fresh` | Impor PowerPoint (PDF tidak memerlukannya) |
-| `chromium` (atau turunannya) | Tangkapan halaman web |
-| `xdg-desktop-portal` dan salah satu backend-nya | Dialog buka dan simpan file |
+| `gstreamer`, `gst-plugins-base` | Required, also for building |
+| `gst-plugins-good` | Playing WebM, including the backgrounds that come with OpenShow |
+| `gst-libav` | Playing MP4, H.264 and AAC |
+| `libreoffice-fresh` | Importing PowerPoint (PDF works without it) |
+| `chromium` or a browser based on it | Capturing web pages |
+| `xdg-desktop-portal` and one of its backends | Dialogs for opening and saving files |
 
-Tanpa paket untuk video, aplikasi tetap berjalan dan menampilkan paket apa yang kurang.
+Without the video packages OpenShow still runs. It shows a still picture in place of the video and names the missing package.
 
-Di Windows, impor PowerPoint memakai LibreOffice atau, jika tidak ada, Microsoft PowerPoint. Tangkapan halaman web memakai Edge, Chrome, atau Brave.
+On Windows, PowerPoint import uses LibreOffice, or Microsoft PowerPoint if LibreOffice is not installed. Web pages are captured with Edge, Chrome or Brave.
 
-## Alur kerja
+## How it works
 
-1. **Pustaka** (bawah): pilih tab, cari, klik untuk melihat di Preview. Tombol `+` atau seret untuk memasukkan ke jadwal.
-2. **Schedule** (kiri): klik untuk Preview, seret untuk mengubah urutan, klik ganda untuk mengedit salinannya. Mengedit dari jadwal tidak mengubah lagu di pustaka.
-3. **Preview → Live**: *Go live* mengirim ke layar. Klik slide mana pun untuk melompat.
-4. **Output** menyalakan layar. Peran tiap layar (jemaat, panggung, mati) dan temanya diatur di tab **Screens**.
+1. **Library** (bottom): choose a tab, search, and click an item to see it in the preview. Press `+` or drag the item to add it to the schedule.
+2. **Schedule** (left): click to preview, drag to reorder, double-click to edit. This edits the copy in the schedule, not the song in the library.
+3. **Preview → Live**: *Go live* sends the item to the screens. Click any slide to jump to it.
+4. **Output** turns the screens on. Choose what each screen shows, and its theme, in the **Screens** tab.
 
-Jika proyektor terputus saat ibadah, output muncul lagi begitu proyektor tersambung. Jika hanya ada satu layar, output terbuka sebagai jendela biasa.
+If a projector is unplugged during a service, its output returns when it is connected again. With a single screen, `Ctrl+Space` switches between the output and the controls.
 
-### Pintasan
+### Themes and backgrounds
 
-Berlaku saat jadwal, preview, atau live yang aktif, bukan saat mengetik di kotak teks.
+*New from picture or video* in the **Themes** tab makes a theme from each file you choose. OpenShow picks dark or light text and dims the picture just enough to keep the words readable. You can change both, and *Automatic* brings its choice back.
 
-| Tombol | Fungsi |
+Four moving backgrounds are included: doves in blue and gold, and Bethlehem under the star at dusk and by night. Three more, *Drift*, *Embers* and *Waves*, are drawn in the colours of the theme.
+
+### The editor
+
+Click a text to edit it, or anything else to move it. Drag the handles to resize; objects snap to the slide's edges and centre, and to each other. Imported PowerPoint slides are pictures, but you can put text boxes, pictures and shapes on top of them.
+
+Zoom from 25% to 400% with `Ctrl` + scroll, the slider, or the keys below. Drag with the middle mouse button to move around, or hold `Space` and drag. While you are writing, press `Esc` first, because `Space` types a space.
+
+The ruler above the slide sets the selected paragraph's left and right indent, first line and tab stops. Click `cm` to switch to inches.
+
+## Keyboard shortcuts
+
+These follow EasyWorship 7. Open **View → Keyboard shortcuts** to search the list, assign other keys, or go back to the standard ones. If a key is already in use, OpenShow says where.
+
+| Live | |
 |---|---|
-| `→` `↓` `Spasi` `PageDown` / `←` `↑` `PageUp` | Slide berikutnya / sebelumnya |
-| `Enter` | Go live |
-| `Esc` | Layar hitam, tekan lagi untuk kembali |
-| `V` lalu angka | Bait ke-n |
-| `C`, atau `C` lalu angka | Chorus |
-| `B` lalu angka | Bridge |
+| `PageDown` | Go live |
+| `↓` / `↑` | Next / previous slide |
+| `→` / `←` | Next / previous item in the schedule |
+| `Home` / `End` | First / last slide |
+| A number, then `Enter` | Go to that slide |
+| `V` / `C`, a number, then `Enter` | Go to that verse / chorus |
+| `Ctrl+L` | Show logo |
+| `Ctrl+B` | Black screen |
+| `Ctrl+C` | Clear text |
+| `Ctrl+Space` | Switch between output and controls |
 
-Di editor lagu: `Ctrl+L` `E` `R` `J` untuk rata kiri, tengah, kanan, dan kiri-kanan; `Ctrl+B` `I` `U`; `Ctrl+Z` / `Ctrl+Y`.
+| Schedule and alerts | |
+|---|---|
+| `Ctrl+O` / `Ctrl+S` | Open / save schedule |
+| `Ctrl+Delete` | Remove the selected item |
+| `Ctrl+N` | Open alerts |
+| `Ctrl+M` | New message on the live screen |
+| `Ctrl+F` | New message for the stage only |
 
-Ruler di atas slide mengatur paragraf yang dipilih: indent kiri, indent kanan, baris pertama, dan tab stop. Tombol `cm` mengganti satuannya ke inci.
+| Editor | |
+|---|---|
+| `Ctrl+S` | Save and close |
+| `Ctrl+=` / `Ctrl+-` | Zoom in / out |
+| `Ctrl+0` / `Ctrl+1` | Fit the slide / 100% |
+| `Ctrl+Z` / `Ctrl+Y` | Undo / redo |
+| `Ctrl+D` | Duplicate |
+| `Ctrl+]` / `Ctrl+[` | Bring forward / send backward |
+| Arrow keys, `Delete` | Nudge or delete the selected object |
+| `Ctrl+Enter` | New slide, or split at the cursor |
+| `Tab` / `Shift+Tab` | Move the line right / left |
+| `Ctrl+Tab` | Insert a tab |
+| `Ctrl+B` / `I` / `U` | Bold / italic / underline |
+| `Ctrl+L` / `E` / `R` / `J` | Align left / centre / right / justify |
 
-## Mengisi pustaka
+You can give a key to every other command too, such as turning the output on or opening a library tab.
 
-- **Lagu**: *Import songs* menerima teks biasa, RTF, OpenLyrics, OpenSong, file teks dari akun SongSelect Anda, dan ZIP berisi banyak file seperti itu. Judul bagian (`Verse 1`, `Chorus`, …) dikenali. Lagu yang sudah ada dengan lirik yang sama dilewati.
-- **PowerPoint**: *Import files* di tab Presentations menerima PPTX, PPT, ODP, dan PDF.
-- **Alkitab**: AYT dan TSI bisa diunduh dari tab Scriptures setelah lisensinya disetujui. TB dan TB2 diisi dari file milik gereja (USFX, USFM, OSIS, atau Zefania; boleh dalam ZIP).
-- **Ayat**: ketik rujukan (`yoh 3:16-17`, `john 3:16`) atau beberapa kata dari ayatnya. Pilih versi kedua untuk menampilkan dua terjemahan sekaligus.
-- **Laporan CCLI**: *Usage report* mengekspor lagu yang pernah tampil ke CSV, beserta nomor CCLI dan tanggalnya.
+## Fill your library
 
-## Pindah dari dan ke EasyWorship
+- **Songs:** *Import songs* reads plain text, RTF, OpenLyrics, OpenSong, text files from your SongSelect account, and ZIP files full of these. It recognises section names (`Verse 1`, `Chorus`, …) and skips songs you already have with the same words.
+- **PowerPoint:** *Import PowerPoint* in the Presentations tab reads PPTX, PPT, ODP and PDF.
+- **Bibles:** download the Indonesian AYT and TSI from the Scriptures tab after accepting their licences. Other translations, such as TB and TB2, come from your church's own file (USFX, USFM, OSIS or Zefania, zipped or not).
+- **Verses:** type a reference (`john 3:16`, `yoh 3:16-17`) or a few words of the verse. Choose a second translation to show both.
+- **CCLI reports:** *Usage report* saves the songs you have shown to a CSV file, with CCLI numbers and dates.
 
-**Dari EasyWorship**: ekspor profilnya dengan EasyWorship Profile Transfer Tool, lalu buka file `.ewprofile` lewat *Import songs* di tab Songs. Jadwal (`.ewsx`) dan `Songs.db` dari profil yang masih terpasang juga bisa dibuka. Setelah lagu masuk, OpenShow menawarkan gambar, video, suara, dan PowerPoint yang ikut di dalamnya. File aslinya tidak pernah diubah.
+## Move from and to EasyWorship
 
-Yang tidak ikut: tema dan format huruf, isi jadwal selain lagu dan media, serta Alkitab. Profil dari EasyWorship 2009 atau lebih lama harus dibuka dulu di versi yang lebih baru.
+**From EasyWorship:** export your profile with EasyWorship's Profile Transfer Tool, then open the `.ewprofile` file with *Import songs*. Schedules (`.ewsx`) and the `Songs.db` of an installed profile work too. After the songs, OpenShow offers the pictures, videos, sounds and PowerPoint files it found. It never changes the original files.
 
-**Ke EasyWorship**: *Export to EasyWorship* menyimpan semua lagu sebagai `.ewprofile`. Impor file itu dengan Profile Transfer Tool sebagai profil baru, lalu jalankan *Rebuild search keys* di menu Profiles ▸ Utilities supaya pencariannya berfungsi. Format ini disusun dari profil asli EasyWorship 7, tetapi belum dicoba di EasyWorship sendiri, jadi simpan cadangan dulu.
+Themes, fonts, Bibles, and schedule items other than songs and media are not imported. Open profiles from EasyWorship 2009 or older in a newer version first.
 
-## Sumber data dan lisensi
+**To EasyWorship:** *Export to EasyWorship* saves all songs as an `.ewprofile`. Import it as a new profile with the Profile Transfer Tool, then run *Rebuild search keys* from Profiles ▸ Utilities so that search works. The format follows a real EasyWorship 7 profile but **has not been tested in EasyWorship itself**, so make a backup first.
 
-| Data | Sumber | Lisensi |
+## Limits
+
+- **SongSelect:** only through files you download yourself. Direct access needs an agreement with CCLI.
+- **Live streams:** capture the output window with OBS. There is no NDI.
+- **Web pages** are shown as pictures and are not interactive.
+- **PowerPoint:** each slide becomes a picture, without animations.
+- **Line breaks in the hymns** are worked out from their metre. Hymns with an irregular metre may need tidying in the editor.
+
+## Sources and licences
+
+| What | Source | Licence |
 |---|---|---|
-| King James Version | [eBible.org](https://ebible.org), `eng-kjv2006` | Domain publik. Di Inggris Raya hak cetaknya dipegang Crown |
-| Himne | [Open Hymnal Project](http://openhymnal.org) | Domain publik. File yang tidak menyatakannya dengan jelas ditolak saat pustaka dibuat |
-| Alkitab Yang Terbuka (AYT) | eBible.org, diunduh pengguna | CC BY-NC |
-| Terjemahan Sederhana Indonesia (TSI) | eBible.org, diunduh pengguna | CC BY-SA. Perjanjian Lama belum lengkap |
-| Ikon Lucide | dari GPUI Kit | ISC |
-| [GStreamer](https://gstreamer.freedesktop.org) dan FFmpeg | hanya di paket Windows, tidak diubah | LGPL; teks lisensinya di folder `licenses` |
+| King James Version | [eBible.org](https://ebible.org), `eng-kjv2006` | Public domain. In the United Kingdom the Crown holds the printing rights |
+| Hymns | [Open Hymnal Project](http://openhymnal.org) | Public domain. Files that do not clearly say so are left out |
+| Alkitab Yang Terbuka (AYT) | eBible.org, downloaded by the user | CC BY-NC |
+| Terjemahan Sederhana Indonesia (TSI) | eBible.org, downloaded by the user | CC BY-SA. The Old Testament is incomplete |
+| Doves | Adapted from a [clip by Nesnad](https://commons.wikimedia.org/wiki/File:Flying-pigeons-tokyo-japan-slowmotion-2021-5-28.webm), Wikimedia Commons | CC BY-SA 4.0 |
+| Bethlehem at dusk | Sky adapted from [ESO/ P. Horálek](https://www.eso.org/public/videos/la_silla_horalek_1/) | CC BY 4.0 |
+| Bethlehem by night | Sky adapted from [ESO/B.Tafreshi](https://www.eso.org/public/videos/uhd_bt_paranal_03/) | CC BY 4.0 |
+| Selawik font | [Microsoft](https://github.com/microsoft/Selawik) | SIL OFL 1.1 |
+| Lucide icons | From GPUI Kit | ISC |
+| [GStreamer](https://gstreamer.freedesktop.org) and FFmpeg | Only in the Windows packages, unchanged | LGPL, see the `licenses` folder |
 
-**TB dan TB2** adalah hak cipta Lembaga Alkitab Indonesia dan tidak disertakan. Untuk izin, hubungi info@alkitab.or.id.
-**Kidung Jemaat dan Nyanyikanlah Kidung Baru** juga tidak disertakan, karena tidak ada lisensi yang mengizinkannya. Impor dari file yang boleh dipakai gereja Anda.
+[CREDITS.md](assets/backgrounds/CREDITS.md) says what was changed in the video clips.
 
-Menampilkan lagu yang masih berhak cipta kepada jemaat memerlukan lisensi, misalnya dari CCLI.
+**TB and TB2** are © Lembaga Alkitab Indonesia and are not included. For permission, write to info@alkitab.or.id.
+**Kidung Jemaat and Nyanyikanlah Kidung Baru** are not included either, because no licence allows it. Import them from files your church may use.
 
-## Batasan
+You need a licence, for example from CCLI, to show copyrighted songs to a congregation.
 
-- **SongSelect**: hanya lewat file yang sudah diunduh. Akses langsung memerlukan kerja sama dengan CCLI.
-- **Siaran langsung**: tangkap jendela output dengan OBS. NDI tidak ada.
-- **Halaman web**: ditampilkan sebagai gambar, tidak interaktif.
-- **PowerPoint**: tiap slide menjadi gambar, tanpa animasi.
-- **Media**: tidak ada pustaka stok, hanya tiga latar bergerak bawaan.
-- **Pemenggalan larik himne** dihitung dari metrum lagunya. Lagu yang metrumnya tidak teratur bisa perlu dirapikan di editor.
+OpenShow is not affiliated with EasyWorship. EasyWorship and other product names belong to their owners.
 
-## Pengembangan
+## Development
 
 ```sh
 cargo run --release
 cargo test
 cargo clippy --all-targets -- -D warnings
 
-# Membaca profil EasyWorship sungguhan, lalu mengekspor dan membacanya kembali
-EASYWORSHIP=profil.ewprofile cargo test --test easyworship -- --ignored --nocapture
+# Read a real EasyWorship profile, export it and read it back
+EASYWORSHIP=profile.ewprofile cargo test --test easyworship -- --ignored --nocapture
 
-# Impor media dan PowerPoint, memerlukan semua program pendukung dan ffmpeg
+# Import media and PowerPoint; needs all the programs above and ffmpeg
 OPENSHOW_DATA_DIR=$(mktemp -d) cargo test --test media_import -- --ignored
 
-# Membangun ulang pustaka awal dari file USFX KJV dan folder ABC Open Hymnal
-cargo run --release --bin seed -- eng-kjv2006_usfx.xml folder-abc/ assets/preset.db
+# Rebuild the starting library from the KJV's USFX file and Open Hymnal's ABC files
+cargo run --release --bin seed -- eng-kjv2006_usfx.xml abc-folder/ assets/preset.db
 ```
 
-Tiap push ke `main` diuji dan dibangun untuk Linux dan Windows oleh GitHub Actions. Untuk merilis, naikkan `version` di `Cargo.toml`, lalu dorong tag dengan nomor yang sama:
+GitHub Actions tests every push to `main` and builds it for Linux and Windows. To release, raise `version` in `Cargo.toml` and push a tag with the same number:
 
 ```sh
-git tag v0.1.0 && git push origin v0.1.0
+git tag v0.2.0 && git push origin v0.2.0
 ```

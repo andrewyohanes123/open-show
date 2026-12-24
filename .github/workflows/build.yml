@@ -51,6 +51,9 @@ jobs:
           name=OpenShow-$version-linux-x86_64
           mkdir -p "dist/$name"
           cp target/release/openshow packaging/openshow.svg packaging/linux/* README.md "dist/$name/"
+          mkdir "dist/$name/licenses"
+          cp assets/backgrounds/CREDITS.md "dist/$name/licenses/backgrounds.md"
+          cp assets/fonts/LICENSE-Selawik.txt "dist/$name/licenses/"
           tar -C dist -czf "dist/$name.tar.gz" "$name"
           PREFIX=$RUNNER_TEMP/prefix "dist/$name/install.sh"
           test -x "$RUNNER_TEMP/prefix/bin/openshow"
@@ -82,17 +85,21 @@ jobs:
           name=OpenShow-$version-windows-x86_64
           python packaging/windows/bundle.py target/release/openshow.exe "$GSTREAMER_ROOT" "dist/$name"
           cp README.md "dist/$name/"
+          cp assets/backgrounds/CREDITS.md "dist/$name/licenses/backgrounds.md"
+          cp assets/fonts/LICENSE-Selawik.txt "dist/$name/licenses/"
           echo "BUNDLE=dist/$name" >> "$GITHUB_ENV"
           echo "VERSION=$version" >> "$GITHUB_ENV"
-      - name: Play a video with only the packaged files
+      - name: Play videos with only the packaged files
         run: |
           gst-launch-1.0 -q videotestsrc num-buffers=60 ! video/x-raw,width=640,height=360 ! openh264enc ! h264parse ! mp4mux name=mux ! filesink location=sample.mp4 \
             audiotestsrc num-buffers=80 ! avenc_aac ! mux.
           cp -r "$BUNDLE" trial
           cp "$GSTREAMER_ROOT/bin/gst-launch-1.0.exe" trial/bin/
           cd trial
-          PATH=/c/Windows/System32 GST_REGISTRY="$(pwd -W)/registry.bin" ./bin/gst-launch-1.0.exe \
-            playbin3 "uri=file:///$(pwd -W)/../sample.mp4" video-sink=fakesink audio-sink=fakesink
+          for video in sample.mp4 assets/backgrounds/doves-blue.webm; do
+            PATH=/c/Windows/System32 GST_REGISTRY="$(pwd -W)/registry.bin" ./bin/gst-launch-1.0.exe \
+              playbin3 "uri=file:///$(pwd -W)/../$video" video-sink=fakesink audio-sink=fakesink
+          done
       - name: Start the packaged program
         shell: pwsh
         run: |
