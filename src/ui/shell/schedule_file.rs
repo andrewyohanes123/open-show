@@ -74,6 +74,7 @@ impl Shell {
                         status += &format!(", but without {}: not found", listed(&missing));
                     }
                     this.status = Some(status.into());
+                    this.used_schedule(path.clone(), cx);
                     // Another schedule may have been opened since.
                     if this.session == session {
                         (this.schedule_path, this.saved) = (Some(path), items);
@@ -153,6 +154,7 @@ impl Shell {
         match next {
             Next::New => {
                 self.session += 1;
+                self.home = None;
                 (self.schedule_path, self.saved) = (None, Vec::new());
                 self.change(cx, |state| state.replace_schedule(Vec::new()));
             }
@@ -184,6 +186,8 @@ impl Shell {
                 this.session += 1;
                 this.saved = this.state.read(cx).schedule.clone();
                 let mut status = format!("Opened {}", name(&path));
+                this.home = None;
+                this.used_schedule(path.clone(), cx);
                 this.schedule_path = Some(path);
                 match added {
                     Ok(added) if added.is_empty() => {}

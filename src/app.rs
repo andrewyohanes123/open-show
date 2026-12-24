@@ -5,7 +5,7 @@ mod place;
 mod preferences;
 pub mod schedule_file;
 
-pub use preferences::{Preferences, WindowSize};
+pub use preferences::{Preferences, Recent, WindowSize};
 
 use crate::{
     backgrounds::CLIPS,
@@ -330,6 +330,12 @@ impl ScreenSetup {
     /// What a display that shows something at all is used for.
     pub fn role(&self) -> Role {
         self.role.unwrap_or_default()
+    }
+
+    /// Chooses the ratio for a display that has the ratio `own` by itself.
+    /// With that one it goes on to follow the display.
+    pub fn set_ratio(&mut self, ratio: Ratio, own: Ratio) {
+        self.ratio = Some(ratio).filter(|ratio| *ratio != own);
     }
 }
 
@@ -1438,6 +1444,15 @@ mod tests {
         let text = serde_json::to_string(&new).unwrap();
         assert!(text.contains(r#""ratio":"4:3","brightness":125"#), "{text}");
         assert_eq!(serde_json::from_str::<ScreenSetup>(&text).unwrap(), new);
+    }
+
+    #[test]
+    fn a_screen_follows_its_own_ratio_again_once_that_is_chosen() {
+        let mut setup = ScreenSetup::default();
+        setup.set_ratio(Ratio::Standard, Ratio::Wide);
+        assert_eq!(setup.ratio, Some(Ratio::Standard));
+        setup.set_ratio(Ratio::Wide, Ratio::Wide);
+        assert_eq!(setup, ScreenSetup::default());
     }
 
     #[test]

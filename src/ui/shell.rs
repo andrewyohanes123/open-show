@@ -3,6 +3,7 @@
 mod alerts;
 mod bibles;
 mod chrome;
+mod home;
 mod schedule_file;
 mod session;
 mod stages;
@@ -49,6 +50,7 @@ use gpui_kit::{
 use alerts::AlertTarget;
 use bibles::BibleForm;
 use chrome::Jump;
+use home::{Home, OpenRecent};
 use schedule_file::{Next, Saving};
 use std::{ops::Range, path::PathBuf};
 
@@ -167,6 +169,8 @@ pub struct Shell {
     alert_target: AlertTarget,
     menu_bar: Entity<AppMenuBar>,
     overlay: Option<Overlay>,
+    /// Covers the schedule, the stages and the library while it is shown.
+    home: Option<Home>,
     song_editor: Option<(Entity<SongEditor>, Subscription)>,
     theme_editor: Entity<ThemeEditor>,
     /// Length of a new countdown, and the address of a page to capture.
@@ -251,6 +255,9 @@ impl Shell {
                     return main && shell.leave_overlay(&event.keystroke, window, cx);
                 }
                 let main = main && shell.focus.is_focused(window);
+                if main && shell.home.is_some() {
+                    return shell.home_key(&event.keystroke, cx);
+                }
                 (main || shell.is_swapped(window)) && shell.jump_key(&event.keystroke, cx)
             });
             if taken.unwrap_or(false) {
@@ -331,6 +338,7 @@ impl Shell {
             alert_target: AlertTarget::Live,
             menu_bar: AppMenuBar::new(cx),
             overlay: None,
+            home: None,
             song_editor: None,
             theme_editor,
             countdown,
@@ -349,6 +357,7 @@ impl Shell {
             _subscriptions: subscriptions,
         };
         this.watch_session(window, cx);
+        this.show_home(cx);
         this.load_bibles(cx);
         this.find_songs(cx);
         this.load_media(cx);
@@ -942,6 +951,23 @@ impl Shell {
         self.output_on = !self.output_on;
         self.sync_outputs(window, cx);
         cx.notify();
+    }
+
+    /// Shows slides in another ratio to the audience. Until there is one, the
+    /// operator's own display counts, as for the previews.
+    fn set_ratio(&mut self, ratio: Ratio, window: &mut Window, cx: &mut Context<Self>) {
+        let mut displays = self.displays(window, cx);
+        let audience = displays.iter().any(|display| display.role == Role::Audience);
+        displays.retain(|display| match audience {
+            true => display.role == Role::Audience,
+            false => display.operator,
+        });
+        self.configure(window, cx, |state| {
+            for display in displays {
+                let own = Ratio::of(display.display.bounds().size);
+                state.screens.entry(display.key).or_default().set_ratio(ratio, own);
+            }
+        });
     }
 
     /// All displays with their setup. The operator's own display stays free
@@ -1869,12 +1895,20 @@ impl Render for Shell {
                 .when(self.overlay.is_none(), |this| this.key_context(Scope::MAIN))
                 .track_focus(&self.focus)
                 .on_action(cx.listener(|this, command: &Run, window, cx| {
-                    this.run(command.0, window, cx)
+                    if !this.home_keeps(command.0) {
+                        this.run(command.0, window, cx)
+                    }
+                }))
+                .on_action(cx.listener(|this, file: &OpenRecent, _, cx| {
+                    this.open_recent(file.0.clone(), cx)
                 }))
                 .child(self.title_bar(cx))
                 .child(self.command_bar(window, cx))
-                .child(
-                    div().flex_1().min_h_0().px(px(5.0)).child(
+                .child(match &self.home {
+                    Some(home) => {
+                        div().flex_1().min_h_0().child(self.home_view(home, window, cx))
+                    }
+                    None => div().flex_1().min_h_0().px(px(5.0)).child(
                         h_resizable("columns")
                             .with_state(&self.splits[0])
                             .child(
@@ -1898,7 +1932,7 @@ impl Render for Shell {
                                 ),
                             ),
                     ),
-                )
+                })
                 .child(self.status_bar(cx))
                 .into_any_element(),
         };

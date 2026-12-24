@@ -91,6 +91,7 @@ commands! {
         Logo Main "logo" "Show logo" ["ctrl-l"]
         SwapScreens Main "swap-screens" "Switch between output and controls" ["ctrl-space"]
         Output Main "output" "Turn output on or off" []
+        SwitchRatio Main "switch-ratio" "Switch between 16:9 and 4:3" []
         PauseClip Main "pause-clip" "Pause or play video" []
         SongCredits Main "song-credits" "Show song credits" []
     }
@@ -106,8 +107,10 @@ commands! {
         JumpBridge Main "jump-bridge" "Go to a bridge: key, number, Enter" []
     }
     "Schedule" {
+        Home Main "home" "Home screen" []
         NewSchedule Main "new-schedule" "New schedule" []
         OpenSchedule Main "open-schedule" "Open schedule" ["ctrl-o"]
+        ClearRecent Main "clear-recent" "Clear recent schedules" []
         SaveSchedule Main "save-schedule" "Save schedule" ["ctrl-s"]
         SaveScheduleAs Main "save-schedule-as" "Save schedule as…" []
         EditItem Main "edit-item" "Edit selected item" []

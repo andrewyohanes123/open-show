@@ -65,13 +65,17 @@ fn menus(appearance: Appearance, prefs: &Preferences) -> Vec<Menu> {
     ])));
     view.items.push(MenuItem::separator());
     view.items.push(item(Shortcuts));
+    let mut file = menu("File", &[
+        &[Home],
+        &[NewSchedule, OpenSchedule, SaveSchedule, SaveScheduleAs],
+        &[ImportSongs, ImportBible, ImportMedia, ImportPresentation],
+        &[ExportSongs, UsageReport],
+        &[Quit],
+    ]);
+    // Right below "Open schedule".
+    file.items.insert(4, MenuItem::Submenu(home::recent_menu(&prefs.recent)));
     vec![
-        menu("File", &[
-            &[NewSchedule, OpenSchedule, SaveSchedule, SaveScheduleAs],
-            &[ImportSongs, ImportBible, ImportMedia, ImportPresentation],
-            &[ExportSongs, UsageReport],
-            &[Quit],
-        ]),
+        file,
         menu("Schedule", &[
             &[NextItem, PreviousItem],
             &[EditItem, RemoveItem],
@@ -82,7 +86,7 @@ fn menus(appearance: Appearance, prefs: &Preferences) -> Vec<Menu> {
             &[ClearText, Black, Logo],
             &[NextSlide, PreviousSlide, FirstSlide, LastSlide],
             &[PauseClip, SongCredits],
-            &[Output, SwapScreens],
+            &[Output, SwitchRatio, SwapScreens],
         ]),
         menu("Alerts", &[&[Alerts], &[LiveMessage, StageMessage, ChildNumber]]),
         view,
@@ -107,6 +111,13 @@ impl Shell {
             Logo => self.change(cx, |state| state.toggle_screen(Screen::Logo)),
             SwapScreens => self.swap_screens(window, cx),
             Output => self.toggle_output(window, cx),
+            SwitchRatio => {
+                let other = match self.state.read(cx).ratio {
+                    Ratio::Wide => Ratio::Standard,
+                    Ratio::Standard => Ratio::Wide,
+                };
+                self.set_ratio(other, window, cx);
+            }
             PauseClip => {
                 if let Some(clip) = self.state.read(cx).live_clip(cx).cloned() {
                     clip.update(cx, |clip, cx| clip.toggle_pause(cx));
@@ -134,6 +145,8 @@ impl Shell {
             JumpVerse => self.start_jump('v'),
             JumpChorus => self.start_jump('c'),
             JumpBridge => self.start_jump('b'),
+            Home => self.toggle_home(cx),
+            ClearRecent => self.clear_recent(cx),
             NewSchedule => self.proceed(Next::New, cx),
             OpenSchedule => self.choose_schedule(window, cx),
             SaveSchedule => self.save_schedule(None, cx),
@@ -257,7 +270,7 @@ impl Shell {
         self.report(saved, cx);
     }
 
-    fn reload_menus(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn reload_menus(&mut self, cx: &mut Context<Self>) {
         let prefs = self.state.read(cx).prefs.clone();
         load_menus(&prefs, cx);
         self.menu_bar.update(cx, |bar, cx| bar.reload(cx));
@@ -350,7 +363,10 @@ impl Shell {
                     .truncate()
                     .text_xs()
                     .text_color(rgb(palette().muted))
-                    .child(format!("{name}{changed} – OpenShow")),
+                    .child(match self.home {
+                        Some(_) => "OpenShow".to_owned(),
+                        None => format!("{name}{changed} – OpenShow"),
+                    }),
             )
             // Keeps the name in the middle, opposite the menus.
             .child(div().w(sized(200.0)).min_w_0())
@@ -371,6 +387,14 @@ impl Shell {
                 .children(key.map(|key| div().text_xs().text_color(rgb(ink)).child(key)))
                 .on_click(Self::runs(command, cx))
         };
+        let ratios = Ratio::ALL.into_iter().enumerate().map(|(index, ratio)| {
+            button(("screen-ratio", index), None, ratio.label(), state.ratio == ratio)
+                .tooltip(tip_of(format!("Show the slides in {} to the audience", ratio.label())))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    window.focus(&this.focus, cx);
+                    this.set_ratio(ratio, window, cx);
+                }))
+        });
         div()
             .flex()
             .flex_none()
@@ -378,6 +402,10 @@ impl Shell {
             .gap_1()
             .h_11()
             .px_2()
+            .child(
+                icon_button("home", "house", Command::Home.label(), self.home.is_some())
+                    .on_click(Self::runs(Command::Home, cx)),
+            )
             .child(tool("folder-open", "Open", Command::OpenSchedule, false))
             .child(tool("save", "Save", Command::SaveSchedule, false))
             .child(divider())
@@ -387,6 +415,8 @@ impl Shell {
             .child(tool("image", "Logo", Command::Logo, screen == Screen::Logo))
             .child(tool("eraser", "Clear text", Command::ClearText, screen == Screen::Clear))
             .child(tool("monitor-off", "Black", Command::Black, screen == Screen::Black))
+            .child(divider())
+            .children(ratios)
             .child(divider())
             .child(tool("monitor-play", "Output", Command::Output, on_output))
     }

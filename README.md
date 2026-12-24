@@ -48,6 +48,8 @@ On Windows, PowerPoint import uses LibreOffice, or Microsoft PowerPoint if Libre
 
 ## How it works
 
+OpenShow starts with a home screen: the schedules you opened or saved last, *New schedule* and *Open a file*. Choose one with a click, or with the arrow keys and `Enter`. `Escape` goes straight to an empty schedule. The house in the toolbar brings the home screen back at any time, without changing what is on the screens, and *File → Open recent* has the same list.
+
 1. **Library** (bottom): choose a tab, search, and press `+` or drag an item to add it to the schedule.
 2. **Schedule** (left): select an item to show it. Drag to reorder, and press the pencil to edit. This edits the copy in the schedule, not the song in the library.
 3. **Live** (top): the slides of the item on the screens. Click any slide to jump to it.
@@ -71,13 +73,13 @@ In Live mode only selecting an item, or choosing or changing its theme, changes 
 
 The controls are a little smaller on screens of up to 1080p, and wherever the system enlarges everything by a fraction such as 125%.
 
-OpenShow remembers the mode, song credits, window and panel sizes, library tab, chosen Bibles and last folder. It never turns the output on by itself when it starts.
+OpenShow remembers the mode, song credits, window and panel sizes, library tab, chosen Bibles, last folder and recent schedules. It never turns the output on by itself when it starts.
 
 If a projector is unplugged during a service, its output returns when it is connected again. With a single screen, `Ctrl+Space` switches between the output and the controls.
 
 ### 4:3 projectors and brightness
 
-OpenShow fills each screen in its own shape, 16:9 or 4:3. On 4:3 the words use the extra height: they grow by up to half until they fill the slide. Your own previews and the editor take the shape of the audience's screen, so you see the same line breaks. To choose the shape yourself, for instance to prepare at home for the projector at church, use *Shape* in the **Screens** tab.
+OpenShow fills each screen in its own shape, 16:9 or 4:3. On 4:3 the words use the extra height: they grow by up to half until they fill the slide. Your own previews and the editor take the shape of the audience's screen, so you see the same line breaks. To choose the shape yourself, for instance to prepare at home for the projector at church, press *16:9* or *4:3* in the toolbar. *Shape* in the **Screens** tab does the same for one screen only, and *Auto* there follows the screen again.
 
 Slides of a presentation that only have text grow in the same way. Slides with pictures, shapes or text boxes keep the arrangement you gave them: one made for 16:9 lies in the middle of a 4:3 screen, as large as its contents allow. The *16:9* and *4:3* buttons in the slide editor change the whole presentation.
 
