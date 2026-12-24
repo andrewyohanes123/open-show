@@ -2,6 +2,7 @@
 //! layers, one accent for anything chosen or being prepared, and red reserved
 //! for what the congregation is seeing. Slides bring their own colours.
 
+use super::scale::scale;
 use gpui_kit::{
     App, Global, TextSystem, WindowAppearance,
     component::{Theme, ThemeConfig, ThemeMode},
@@ -118,7 +119,7 @@ fn controls(palette: &Palette, mode: ThemeMode) -> Rc<ThemeConfig> {
         "name": format!("OpenShow {}", mode.name()),
         "mode": mode,
         "font.family": FONT,
-        "font.size": 16.0,
+        "font.size": 16.0 * scale(),
         "radius": 4,
         "radius.lg": 8,
         "window.radius": 8,

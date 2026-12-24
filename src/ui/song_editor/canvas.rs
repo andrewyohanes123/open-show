@@ -80,7 +80,7 @@ impl SongEditor {
         if document.to_plain().trim().is_empty() {
             return Frame::default();
         }
-        let area = words_in(place);
+        let area = words_in(place, self.ratio());
         let (layout, _) = layout_text(document, area, &self.theme.text(), window);
         Frame { y: place.y + area.top(&layout), height: layout.height, ..place }
     }
@@ -250,9 +250,10 @@ impl SongEditor {
     /// The edges and middle of the slide and of everything else on it.
     fn snap_lines(&self, element: Element) -> (Vec<f32>, Vec<f32>) {
         let slide = self.slide();
-        let page = Frame::new(0.0, 0.0, SLIDE_WIDTH, SLIDE_HEIGHT);
+        let ratio = self.ratio();
+        let page = ratio.page();
         let others = slide.elements().filter(|other| *other != element);
-        let frames = others.map(|other| slide.frame(other, &self.theme)).chain([page]);
+        let frames = others.map(|other| slide.frame(other, &self.theme, ratio)).chain([page]);
         let frames: Vec<Frame> = frames.collect();
         (
             frames.iter().flat_map(|frame| frame.columns()).collect(),
@@ -339,7 +340,7 @@ impl SongEditor {
             if !event.is_held {
                 self.remember(cx);
             }
-            let frame = self.slide().frame(element, &self.theme).moved(dx * step, dy * step);
+            let frame = self.slide().frame(element, &self.theme, self.ratio()).moved(dx * step, dy * step);
             self.slide_mut().set_frame(element, frame);
             cx.notify();
         };
@@ -383,17 +384,22 @@ impl SongEditor {
         }
     }
 
+    /// A long song needs more room than a slide has.
+    fn page_height(&self, window: &Window, cx: &App) -> f32 {
+        let ratio = self.ratio();
+        if self.deck {
+            return ratio.height();
+        }
+        let spare = ratio.height() - self.slide().words_area(&self.theme, ratio).height;
+        self.frame(Element::Words, window, cx).height + spare
+    }
+
     /// Notes where the canvas is and how large the page has to be.
     fn measure(&mut self, bounds: Bounds<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
         self.bounds = bounds;
-        let slide = self.slide();
-        let spare = SLIDE_HEIGHT - slide.words_area(&self.theme).height;
-        let page = match self.deck {
-            true => SLIDE_HEIGHT,
-            false => self.frame(Element::Words, window, cx).height + spare,
-        };
+        let page = self.page_height(window, cx);
         let (width, height) = (bounds.size.width.into(), bounds.size.height.into());
-        if self.view.resize(width, height, page) {
+        if self.view.resize(width, height, self.ratio(), page) {
             cx.on_next_frame(window, |this, window, cx| this.zoomed(window, cx));
         }
     }
@@ -417,10 +423,9 @@ impl SongEditor {
                 .h(px(frame.height * zoom))
         };
         let words = self.frame(Element::Words, window, cx);
-        let spare = SLIDE_HEIGHT - self.slide().words_area(&self.theme).height;
-        let height = if self.deck { SLIDE_HEIGHT } else { words.height + spare };
+        let (ratio, height) = (self.ratio(), self.page_height(window, cx));
         let page = place(Frame::new(0.0, 0.0, SLIDE_WIDTH, height)).shadow_md().child(
-            if height > SLIDE_HEIGHT {
+            if height > ratio.height() {
                 let (top, bottom) = self.theme.background;
                 let (top, bottom) = (rgb(top), rgb(bottom));
                 let (top, bottom) = (linear_color_stop(top, 0.0), linear_color_stop(bottom, 1.0));
@@ -428,7 +433,8 @@ impl SongEditor {
             } else {
                 let without = writing.map(|(element, _)| element);
                 let moment = Moment { without, ..Moment::default() };
-                slide_at(Some(self.slide().clone()), self.theme.clone(), moment).into_any_element()
+                slide_at(Some(self.slide().clone()), self.theme.clone(), ratio, moment)
+                    .into_any_element()
             },
         );
         let slide = self.slide();
@@ -443,7 +449,7 @@ impl SongEditor {
             |_, _, _| {},
             move |bounds, _, window, _| {
                 let origin = bounds.origin + point(px(view.x), px(view.y));
-                paint_marks(origin, zoom, frame, guides, window);
+                paint_marks(origin, zoom, frame, guides, ratio, window);
             },
         );
         let ruler = div()
@@ -500,12 +506,13 @@ fn paint_marks(
     zoom: f32,
     frame: Option<Frame>,
     guides: (Option<f32>, Option<f32>),
+    ratio: Ratio,
     window: &mut Window,
 ) {
     let accent = Hsla::from(rgb(palette().accent));
     let guide = rgb(palette().live);
     if let Some(x) = guides.0 {
-        let line = Frame::new(x, 0.0, 0.0, SLIDE_HEIGHT).on_screen(origin, zoom);
+        let line = Frame::new(x, 0.0, 0.0, ratio.height()).on_screen(origin, zoom);
         window.paint_quad(fill(Bounds::new(line.origin, size(px(1.0), line.size.height)), guide));
     }
     if let Some(y) = guides.1 {

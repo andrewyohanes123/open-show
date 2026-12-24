@@ -34,7 +34,7 @@ impl SongEditor {
             Target::Library | Target::Presentation(_) => "Saves to the library",
             Target::Schedule(_) => "Changes this schedule only",
         };
-        let narrow = window.viewport_size().width < px(1000.0);
+        let narrow = window.viewport_size().width < sized(1000.0);
         let name = |name: &'static str| if narrow { "" } else { name };
         let shape = |id: &'static str, glyph, tip, shape: Shape| {
             icon_button(id, glyph, tip, false)
@@ -72,6 +72,14 @@ impl SongEditor {
                 .child(shape("add-circle", "circle", "Ellipse", Shape::Ellipse))
                 .child(shape("add-triangle", "triangle", "Triangle", Shape::Triangle))
                 .child(shape("add-arrow", "move-right", "Arrow", Shape::Arrow))
+                .child(divider())
+                .children(Ratio::ALL.into_iter().enumerate().map(|(index, ratio)| {
+                    button(("ratio", index), None, ratio.label(), self.ratio() == ratio)
+                        .tooltip(tip_of("Proportions of the slides in this presentation"))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.set_ratio(ratio, window, cx)
+                        }))
+                }))
             })
             .child(div().flex_1())
             .child(
@@ -338,11 +346,11 @@ impl SongEditor {
                     .on_click(Self::runs(Command::ZoomFit, cx)),
             )
             .child(tool(Command::ZoomOut, "zoom-out"))
-            .child(div().w(px(150.0)).flex_none().child(Slider::new(&self.zoom)))
+            .child(div().w(sized(150.0)).flex_none().child(Slider::new(&self.zoom)))
             .child(tool(Command::ZoomIn, "zoom-in"))
             .child(
                 button("percent", None, format!("{:.0}%", self.view.zoom * 100.0), false)
-                    .w(px(58.0))
+                    .w(sized(58.0))
                     .h_7()
                     .tooltip(command_tip(Command::ZoomFull, cx))
                     .on_click(Self::runs(Command::ZoomFull, cx)),

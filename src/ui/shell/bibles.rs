@@ -368,7 +368,7 @@ impl Shell {
                         div()
                             .flex()
                             .gap_3()
-                            .child(field("Abbreviation, as on the slides", &form.abbreviation).w(px(220.0)))
+                            .child(field("Abbreviation, as on the slides", &form.abbreviation).w(sized(220.0)))
                             .child(field("Language", &form.language).flex_1()),
                     )
                     .child(field("Copyright", &form.copyright))
@@ -552,7 +552,7 @@ impl Shell {
                             verse.verse
                         );
                         row(("verse", index), false)
-                            .child(div().w(px(150.0)).flex_none().truncate()
+                            .child(div().w(sized(150.0)).flex_none().truncate()
                                 .text_color(rgb(palette().accent)).child(place))
                             .child(div().flex_1().min_w_0().truncate().child(verse.text))
                             .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
@@ -573,7 +573,7 @@ impl Shell {
             .child(
                 div()
                     .id("versions")
-                    .w(px(240.0))
+                    .w(sized(240.0))
                     .flex_none()
                     .px_2()
                     .overflow_y_scroll()
@@ -602,8 +602,8 @@ impl Shell {
                             .child(
                                 div()
                                     .flex_1()
-                                    .min_w(px(180.0))
-                                    .max_w(px(320.0))
+                                    .min_w(sized(180.0))
+                                    .max_w(sized(320.0))
                                     .child(Input::new(&self.verse_search)),
                             )
                             .child(button("add-passage", Some("plus"), "Add passage", false)

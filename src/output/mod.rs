@@ -1,8 +1,9 @@
 //! The windows the congregation and the people on stage see.
 
 use crate::{
-    app::{AppState, Role, Screen},
-    slide::{Moment, Slide, Theme, playing, slide_at, slide_view},
+    app::{AppState, Role, Screen, ScreenSetup},
+    media::tone::{self, Brightness, Tone},
+    slide::{Moment, Ratio, Slide, Theme, playing, playing_tone, slide_at, slide_view},
     ui::commands::{Command, Run, Scope},
 };
 use gpui_kit::{prelude::*, *};
@@ -35,6 +36,8 @@ pub struct OutputView {
     state: Entity<AppState>,
     /// The display this window is on; its setup may change while open.
     display: String,
+    /// Known beforehand in a window, whose own shape says nothing.
+    ratio: Option<Ratio>,
     current: Picture,
     previous: Picture,
     /// Restarts the fade whenever the picture changes.
@@ -67,16 +70,21 @@ fn picture(state: &AppState, display: &str) -> Picture {
 }
 
 /// The logo as large as its place allows; `size` is that of the built-in one.
-pub fn logo(path: &Option<PathBuf>, size: Pixels) -> AnyElement {
+pub fn logo(path: &Option<PathBuf>, size: Pixels, brightness: Brightness) -> AnyElement {
     let area = div().size_full().flex().items_center().justify_center();
-    match path {
-        Some(path) => area
-            .bg(black())
-            .child(img(path.clone()).size_full().object_fit(ObjectFit::Contain))
-            .into_any_element(),
+    match path.clone() {
+        Some(path) => {
+            let tone = Tone::new(brightness, 0.0, false);
+            let picture = img(move |window: &mut Window, cx: &mut App| {
+                tone::load(&path, tone, window, cx).map(Ok)
+            });
+            area.bg(black())
+                .child(picture.size_full().object_fit(ObjectFit::Contain))
+                .into_any_element()
+        }
         None => area
-            .bg(rgb(ink::BASE))
-            .text_color(rgb(ink::TEXT))
+            .bg(rgb(brightness.of(ink::BASE)))
+            .text_color(rgb(brightness.of(ink::TEXT)))
             .text_size(size)
             .child("OpenShow")
             .into_any_element(),
@@ -133,6 +141,7 @@ impl OutputView {
     pub fn new(
         state: Entity<AppState>,
         display: String,
+        ratio: Option<Ratio>,
         run: Runner,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -150,7 +159,7 @@ impl OutputView {
             loop {
                 cx.background_executor().timer(Duration::from_secs(1)).await;
                 let alive = this.update(cx, |this, cx| {
-                    if this.role(cx) == Role::Stage {
+                    if this.setup(cx).role() == Role::Stage {
                         cx.notify();
                     }
                 });
@@ -162,6 +171,7 @@ impl OutputView {
         let mut this = Self {
             state,
             display,
+            ratio,
             previous: current.clone(),
             current,
             generation: 0,
@@ -176,8 +186,8 @@ impl OutputView {
         this
     }
 
-    fn role(&self, cx: &App) -> Role {
-        self.state.read(cx).screens.get(&self.display).map_or(Role::Audience, |setup| setup.role)
+    fn setup(&self, cx: &App) -> ScreenSetup {
+        self.state.read(cx).screens.get(&self.display).cloned().unwrap_or_default()
     }
 
     fn follow_players(&mut self, cx: &mut Context<Self>) {
@@ -191,16 +201,18 @@ impl OutputView {
         }
     }
 
-    fn paint(&self, picture: &Picture, cx: &App) -> AnyElement {
+    fn paint(&self, picture: &Picture, look: (Ratio, Brightness), cx: &App) -> AnyElement {
+        let (ratio, brightness) = look;
         let content = match picture {
             Picture::Black => return div().size_full().bg(black()).into_any_element(),
-            Picture::Logo(path) => return logo(path, px(96.0)),
+            Picture::Logo(path) => return logo(path, px(96.0), brightness),
             Picture::Slide(content) => content,
         };
         let state = self.state.read(cx);
         let (mut slide, theme) = (**content).clone();
+        let tone = playing_tone(slide.as_ref(), &theme, brightness);
         let video = playing(slide.as_ref(), &theme)
-            .and_then(|(media, looping)| state.player(&media, looping, cx)?.read(cx).frame.clone());
+            .and_then(|(media, looping)| state.player(&media, looping, cx)?.read(cx).frame(tone));
         if slide.as_ref().is_some_and(|slide| slide.countdown.is_some())
             && let Some(live) = state.live_slide().filter(|live| live.countdown.is_some())
         {
@@ -208,7 +220,8 @@ impl OutputView {
         }
         // Counted from the epoch of the window, so slides share one movement.
         let time = self.opened.elapsed().as_secs_f32() + Moment::default().time;
-        slide_at(slide, theme, Moment { video, time, without: None }).into_any_element()
+        let moment = Moment { video, time, brightness, ..Moment::default() };
+        slide_at(slide, theme, ratio, moment).into_any_element()
     }
 
     fn stage(&self, unit: Unit, cx: &App) -> AnyElement {
@@ -256,7 +269,7 @@ impl OutputView {
                     .children(state.nursery.clone().map(|number| nursery(number, unit)))
                     .child(jiff::Zoned::now().strftime("%H:%M:%S").to_string()),
             )
-            .child(div().flex_1().min_h_0().child(slide_view(now, look(0xffffff, 54.0))))
+            .child(div().flex_1().min_h_0().child(slide_view(now, look(0xffffff, 54.0), Ratio::Wide)))
             .child(
                 div()
                     .h(relative(0.26))
@@ -267,7 +280,7 @@ impl OutputView {
                     .border_color(rgb(ink::LINE))
                     .child(div().w(unit.of(320.0)).flex_none().px(unit.of(24.0)).text_color(muted).child(next_label))
                     .child(div().h_full().flex_1().min_w_0()
-                        .child(slide_view(next, look(ink::MUTED, 84.0)))),
+                        .child(slide_view(next, look(ink::MUTED, 84.0), Ratio::Wide))),
             )
             .children(state.stage_message.clone().map(|message| {
                 div()
@@ -286,7 +299,11 @@ impl OutputView {
 
 impl Render for OutputView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let stage = self.role(cx) == Role::Stage;
+        let setup = self.setup(cx);
+        let stage = setup.role() == Role::Stage;
+        let ratio = setup.ratio.or(self.ratio);
+        let ratio = ratio.unwrap_or_else(|| Ratio::of(window.viewport_size()));
+        let look = (ratio, setup.brightness);
         let unit = Unit::of_window(window);
         let moving = |picture: &Picture| match picture {
             Picture::Slide(content) => {
@@ -300,12 +317,13 @@ impl Render for OutputView {
             window.request_animation_frame();
         }
         let layer = |child: AnyElement| div().absolute().inset_0().child(child);
+        let layer_of = |color: Hsla| div().absolute().inset_0().bg(color);
         let pictures = if stage {
             vec![layer(self.stage(unit, cx)).into_any_element()]
         } else {
             vec![
-                layer(self.paint(&self.previous, cx)).into_any_element(),
-                layer(self.paint(&self.current, cx))
+                layer(self.paint(&self.previous, look, cx)).into_any_element(),
+                layer(self.paint(&self.current, look, cx))
                     .with_animation(("fade", self.generation), Animation::new(FADE), |layer, at| {
                         layer.opacity(at)
                     })
@@ -330,6 +348,10 @@ impl Render for OutputView {
                     let edge = unit.of(36.0);
                     div().absolute().top(edge).right(edge).child(nursery(number, unit))
                 }))
+            })
+            // Over everything, or the alerts would still be glaring.
+            .when(!stage && setup.brightness.veil() > 0.0, |this| {
+                this.child(layer_of(black().opacity(setup.brightness.veil())))
             })
     }
 }
@@ -372,6 +394,7 @@ pub enum Place {
 struct Source {
     state: Entity<AppState>,
     display: String,
+    ratio: Option<Ratio>,
     run: Runner,
 }
 
@@ -379,16 +402,20 @@ pub fn open(
     state: Entity<AppState>,
     display: &Rc<dyn PlatformDisplay>,
     place: Place,
+    ratio: Ratio,
     run: Runner,
     cx: &mut App,
 ) -> Opening {
-    let source = Source { state, display: display_key(display), run };
+    let own = (place == Place::Window).then_some(ratio);
+    let source = Source { state, display: display_key(display), ratio: own, run };
     let (id, bounds) = (Some(display.id()), display.bounds());
     let fullscreen = WindowBounds::Fullscreen(bounds);
     match place {
         Place::Screen => {}
         Place::Window => {
-            let bounds = Bounds::centered(None, size(px(960.0), px(540.0)), cx);
+            let height = 540.0;
+            let size = size(px(ratio.width_at(height)), px(height));
+            let bounds = Bounds::centered(None, size, cx);
             let bounds = WindowBounds::Windowed(bounds);
             return open_with(bounds, None, WindowKind::Normal, false, source, cx);
         }
@@ -444,8 +471,8 @@ fn open_with(
     };
     // Not the kit's `open_window`: its root view draws a frame and a shadow.
     cx.open_window(options, move |window, cx| {
-        let Source { state, display, run } = source;
-        let view = cx.new(|cx| OutputView::new(state, display, run, cx));
+        let Source { state, display, ratio, run } = source;
+        let view = cx.new(|cx| OutputView::new(state, display, ratio, run, cx));
         window.focus(&view.read(cx).focus.clone(), cx);
         view
     })

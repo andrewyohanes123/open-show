@@ -3,12 +3,14 @@
 mod alerts;
 mod bibles;
 mod chrome;
+mod schedule_file;
 mod session;
 mod stages;
 
 use super::{
     commands::{self, Command, Keys, Run, Scope, key_name},
     palette::{self, Appearance, palette},
+    scale,
     shortcuts::{ShortcutsDialog, ShortcutsEvent},
     song_editor::{SongEditor, SongEditorEvent, Target},
     theme_editor::{ThemeChanged, ThemeEditor},
@@ -28,9 +30,9 @@ use crate::{
         easyworship,
         song_file,
     },
-    media::{self, Media, MediaKind, look::Look},
+    media::{self, Media, MediaKind, look::Look, tone::Brightness},
     output::{self, OutputView, Place},
-    slide::{Slide, Theme, slide_view},
+    slide::{Ratio, Slide, Theme, slide_view},
 };
 use gpui_kit::{
     component::{
@@ -47,6 +49,7 @@ use gpui_kit::{
 use alerts::AlertTarget;
 use bibles::BibleForm;
 use chrome::Jump;
+use schedule_file::{Next, Saving};
 use std::{ops::Range, path::PathBuf};
 
 const SEARCH_LIMIT: u32 = 200;
@@ -121,7 +124,9 @@ enum Overlay {
     Shortcuts { dialog: Entity<ShortcutsDialog>, _events: Subscription },
     Alerts,
     /// Asks before unsaved changes are dropped.
-    NewSchedule,
+    Unsaved(Next),
+    /// Asks before a file from outside closes the editor.
+    LeaveEditor(PathBuf),
     /// Details of a Bible that is imported or renamed.
     Bible(Box<BibleForm>),
     /// Asks before a Bible is removed.
@@ -175,6 +180,12 @@ pub struct Shell {
     /// The file the schedule was opened from or saved to, and its contents.
     schedule_path: Option<PathBuf>,
     saved: Vec<Item>,
+    saving: Saving,
+    opening: Option<Task<()>>,
+    /// Counts the schedules, to tell them apart.
+    session: usize,
+    /// Waits until a dialog is closed.
+    to_open: Option<PathBuf>,
     status: Option<SharedString>,
     _subscriptions: Vec<Subscription>,
 }
@@ -247,7 +258,8 @@ impl Shell {
             }
         })
         .detach();
-        cx.observe_window_bounds(window, |_, window, cx| {
+        cx.observe_window_bounds(window, |this, window, cx| {
+            this.follow_screen(window, cx);
             // Measured once the new size is on the screen.
             cx.on_next_frame(window, |this, window, cx| {
                 this.fit_panels(window, cx);
@@ -255,6 +267,7 @@ impl Shell {
             });
         })
         .detach();
+        cx.observe_window_display(window, |this, window, cx| this.follow_screen(window, cx)).detach();
         let (shell, own) = (cx.weak_entity(), window.window_handle());
         cx.observe_displays(move |_, cx| {
             let shell = shell.clone();
@@ -292,7 +305,7 @@ impl Shell {
             focus: cx.focus_handle(),
             splits: [(); 3].map(|_| cx.new(|_| ResizableState::default())),
             start: (
-                prefs.schedule.unwrap_or(270.0),
+                prefs.schedule.unwrap_or_else(|| sized(270.0).into()),
                 prefs.library,
                 prefs.preview.unwrap_or(0.5).clamp(0.1, 0.9),
             ),
@@ -328,6 +341,10 @@ impl Shell {
             jump: None,
             schedule_path: None,
             saved: Vec::new(),
+            saving: Saving::default(),
+            opening: None,
+            session: 0,
+            to_open: None,
             status: None,
             _subscriptions: subscriptions,
         };
@@ -335,8 +352,38 @@ impl Shell {
         this.load_bibles(cx);
         this.find_songs(cx);
         this.load_media(cx);
+        // Under Wayland a window learns its scale only after it has opened.
+        if !scale::on_wayland() {
+            scale::follow(window, cx);
+        }
+        this.follow_ratio(window, cx);
         window.focus(&this.focus, cx);
         this
+    }
+
+    /// Suits the window to the screen it is on, which it may only know now.
+    fn follow_screen(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        scale::follow(window, cx);
+        self.follow_ratio(window, cx);
+    }
+
+    /// Shows slides in the proportions the audience sees.
+    fn follow_ratio(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let displays = self.displays(window, cx);
+        let audience = |display: &&Display| display.role == Role::Audience;
+        let ratio = displays
+            .iter()
+            .filter(audience)
+            .find(|display| !display.operator)
+            .or_else(|| displays.iter().find(audience))
+            .or_else(|| displays.iter().find(|display| display.operator))
+            .map_or(Ratio::default(), Display::ratio);
+        self.state.update(cx, |state, cx| {
+            if state.ratio != ratio {
+                state.ratio = ratio;
+                cx.notify();
+            }
+        });
     }
 
     fn report<T>(&mut self, result: anyhow::Result<T>, cx: &mut Context<Self>) -> Option<T> {
@@ -467,7 +514,15 @@ impl Shell {
         let db = &self.state.read(cx).db;
         let stored = files.and_then(|files| {
             if presentation {
-                let item = Item::from_media(title.clone(), Kind::Presentation, files);
+                let mut item = Item::from_media(title.clone(), Kind::Presentation, files);
+                for slide in &mut item.slides {
+                    // Notes placed on the picture have to stay there.
+                    let picture = slide.media.as_ref().and_then(Media::still);
+                    let picture = picture.and_then(|path| image::image_dimensions(path).ok());
+                    slide.ratio = picture.map_or(Ratio::default(), |(width, height)| {
+                        Ratio::of(size(px(width as f32), px(height as f32)))
+                    });
+                }
                 return db.save_presentation(None, &item).map(|_| ());
             }
             files.iter().try_for_each(|file| db.add_media(&title, file).map(|_| ()))
@@ -795,11 +850,16 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let editor = cx.new(|cx| SongEditor::new(song, slides, target, theme, window, cx));
+        let look = (theme, self.state.read(cx).ratio);
+        let editor = cx.new(|cx| SongEditor::new(song, slides, target, look, window, cx));
         let subscription =
             cx.subscribe_in(&editor, window, |this, _, event: &SongEditorEvent, window, cx| {
-                if let SongEditorEvent::Save(song, slides, target) = event {
-                    this.store(song, slides, *target, cx);
+                match event {
+                    SongEditorEvent::Save(song, slides, target) => {
+                        this.store(song, slides, *target, cx)
+                    }
+                    SongEditorEvent::Cancel => {}
+                    SongEditorEvent::CloseWindow => return this.close(window, cx),
                 }
                 this.song_editor = None;
                 window.focus(&this.focus, cx);
@@ -878,75 +938,6 @@ impl Shell {
         self.edit(song, slides, Target::Schedule(index), theme, window, cx);
     }
 
-    fn save_schedule(&mut self, cx: &mut Context<Self>) {
-        let name = self.schedule_path.as_deref().and_then(std::path::Path::file_name);
-        let name = name.map_or("service.openshow".into(), |name| name.to_string_lossy());
-        self.choose_new_file(&name, "openshow", cx, |this, path, cx| this.write_schedule(path, cx));
-    }
-
-    fn write_schedule(&mut self, path: PathBuf, cx: &mut Context<Self>) {
-        let state = self.state.read(cx);
-        let (result, items) = (state.save_schedule(&path), state.schedule.clone());
-        if self.report(result, cx).is_some() {
-            self.status = Some(format!("Saved {}", path.display()).into());
-            (self.schedule_path, self.saved) = (Some(path), items);
-        }
-    }
-
-    fn open_schedule(&mut self, window: &Window, cx: &mut Context<Self>) {
-        self.choose_files(false, window, cx, |this, paths, _, cx| {
-            let path = paths[0].clone();
-            let result = this.state.update(cx, |state, cx| {
-                cx.notify();
-                state.open_schedule(&path)
-            });
-            if this.report(result, cx).is_some() {
-                this.saved = this.state.read(cx).schedule.clone();
-                this.schedule_path = Some(path);
-            }
-        });
-    }
-
-    /// Starts over, but not without asking when that would lose something.
-    fn new_schedule(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.state.read(cx).schedule == self.saved {
-            self.clear_schedule(cx);
-        } else {
-            self.open_overlay(Overlay::NewSchedule, window, cx);
-        }
-    }
-
-    fn clear_schedule(&mut self, cx: &mut Context<Self>) {
-        (self.schedule_path, self.saved) = (None, Vec::new());
-        self.change(cx, |state| state.replace_schedule(Vec::new()));
-    }
-
-    fn new_schedule_dialog(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let content = div()
-            .child(div().px_5().pb_5().text_sm().child(
-                "The schedule has changes that are not saved. Starting a new one drops them.",
-            ))
-            .child(
-                dialog_buttons()
-                    .child(outlined(button("keep", None, "Cancel", false)).on_click(
-                        cx.listener(|this, _, window, cx| this.close_overlay(window, cx)),
-                    ))
-                    .child(outlined(button("save-first", None, "Save…", false)).on_click(
-                        cx.listener(|this, _, window, cx| {
-                            this.close_overlay(window, cx);
-                            this.run(Command::SaveSchedule, window, cx);
-                        }),
-                    ))
-                    .child(button("drop", None, "New schedule", true).on_click(cx.listener(
-                        |this, _, window, cx| {
-                            this.close_overlay(window, cx);
-                            this.clear_schedule(cx);
-                        },
-                    ))),
-            );
-        dialog("Start a new schedule?", 460.0, content)
-    }
-
     fn toggle_output(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.output_on = !self.output_on;
         self.sync_outputs(window, cx);
@@ -970,19 +961,19 @@ impl Shell {
             .map(|display| {
                 let operator = alone || Some(display.id()) == operator;
                 let key = output::display_key(&display);
-                let setup = screens.get(&key).cloned().unwrap_or(ScreenSetup {
-                    role: if operator && !alone { Role::Off } else { Role::Audience },
-                    theme: None,
-                });
-                Display { key, display, operator, setup }
+                let setup = screens.get(&key).cloned().unwrap_or_default();
+                let usual = if operator && !alone { Role::Off } else { Role::Audience };
+                let role = setup.role.unwrap_or(usual);
+                Display { key, display, operator, role, setup }
             })
             .collect()
     }
 
     /// Opens and closes output windows to match the switch and the setup.
     fn sync_outputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.follow_ratio(window, cx);
         let mut wanted = self.displays(window, cx);
-        wanted.retain(|display| self.output_on && display.setup.role != Role::Off);
+        wanted.retain(|display| self.output_on && display.role != Role::Off);
         self.close_outputs_except(&wanted, cx);
         for display in wanted {
             let place = if display.operator { Place::Window } else { Place::Screen };
@@ -993,8 +984,9 @@ impl Shell {
     /// Follows a projector being unplugged and connected again, without the
     /// operator having to do anything in the middle of a service.
     fn displays_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.follow_ratio(window, cx);
         let mut wanted = self.displays(window, cx);
-        wanted.retain(|display| self.output_on && display.setup.role != Role::Off);
+        wanted.retain(|display| self.output_on && display.role != Role::Off);
         self.close_outputs_except(&wanted, cx);
         // Losing the projector must not throw a window over the controls.
         for display in wanted.into_iter().filter(|display| !display.operator) {
@@ -1057,12 +1049,13 @@ impl Shell {
     }
 
     fn open_output(&mut self, display: Display, place: Place, cx: &mut Context<Self>) {
+        let ratio = display.ratio();
         let Display { key, display, .. } = display;
         if self.outputs.iter().any(|output| output.key == key) {
             return;
         }
         self.outputs.push(OutputWindow { key: key.clone(), place, handle: None });
-        let opening = output::open(self.state.clone(), &display, place, self.runner.clone(), cx);
+        let opening = output::open(self.state.clone(), &display, place, ratio, self.runner.clone(), cx);
         cx.spawn(async move |this, cx| {
             let opened = opening.await;
             let _ = this.update(cx, |this, cx| {
@@ -1268,8 +1261,8 @@ impl Shell {
         // The tools that are used least give up their names first.
         let state = self.state.read(cx);
         let studio = state.prefs.studio;
-        let taken = if studio || state.preview.is_none() { px(0.0) } else { stages::PREPARED };
-        let narrow = window.viewport_size().width - taken < px(1180.0);
+        let taken = if studio || state.preview.is_none() { px(0.0) } else { sized(stages::PREPARED) };
+        let narrow = window.viewport_size().width - taken < sized(1180.0);
         let name = move |name: &'static str| if narrow { "" } else { name };
         let list = uniform_list(
             "song-list",
@@ -1287,9 +1280,9 @@ impl Shell {
                         };
                         row(("song", index), this.song == Some(id))
                             .child(div().flex_1().min_w_0().truncate().child(title.clone()))
-                            .child(div().w(px(260.0)).truncate().text_color(rgb(palette().muted))
+                            .child(div().w(sized(260.0)).truncate().text_color(rgb(palette().muted))
                                 .child(song.author))
-                            .child(div().w(px(120.0)).truncate().text_color(rgb(palette().muted))
+                            .child(div().w(sized(120.0)).truncate().text_color(rgb(palette().muted))
                                 .child(place))
                             .child(icon_button(("add-song", index), "plus", "Add to the schedule", false).on_click(
                                 cx.listener(move |this, _, _, cx| {
@@ -1327,7 +1320,7 @@ impl Shell {
                     .gap_1()
                     .px_2()
                     .pb_2()
-                    .child(div().w(px(320.0)).min_w(px(180.0)).child(Input::new(&self.song_search)))
+                    .child(div().w(sized(320.0)).min_w(sized(180.0)).child(Input::new(&self.song_search)))
                     .child(button("new-song", Some("plus"), "New song", false)
                         .on_click(Self::runs(Command::NewSong, cx)))
                     .child(button("edit-song", Some("pencil"), "Edit", false).on_click(
@@ -1402,7 +1395,7 @@ impl Shell {
             };
             let item = Item::from_media(entry.title.clone(), Kind::Media, vec![entry.media.clone()]);
             let current = self.media_selected == Some(id);
-            tile(("media", id as usize), glyph, &item, current)
+            tile(("media", id as usize), glyph, &item, self.state.read(cx).ratio, current)
                 .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
                     window.focus(&this.focus, cx);
                     this.select_media(id, window, cx);
@@ -1426,10 +1419,10 @@ impl Shell {
                     .pb_2()
                     .child(button("import-media", Some("file-down"), "Import files", false)
                         .on_click(Self::runs(Command::ImportMedia, cx)))
-                    .child(div().w(px(80.0)).child(Input::new(&self.countdown)))
+                    .child(div().w(sized(80.0)).child(Input::new(&self.countdown)))
                     .child(button("countdown", Some("timer"), "Countdown", false)
                         .on_click(cx.listener(|this, _, _, cx| this.show_countdown(cx))))
-                    .child(div().w(px(220.0)).child(Input::new(&self.page)))
+                    .child(div().w(sized(220.0)).child(Input::new(&self.page)))
                     .child(button("capture", Some("globe"), "Capture page", false)
                         .on_click(cx.listener(|this, _, _, cx| this.capture_page(cx))))
                     .when(selected.is_some(), |this| {
@@ -1457,8 +1450,8 @@ impl Shell {
                         ))
                     })
                     .when(timed, |this| {
-                        this.child(div().w(px(110.0)).child(Input::new(&self.trim[0])))
-                            .child(div().w(px(110.0)).child(Input::new(&self.trim[1])))
+                        this.child(div().w(sized(110.0)).child(Input::new(&self.trim[0])))
+                            .child(div().w(sized(110.0)).child(Input::new(&self.trim[1])))
                             .child(button("trim", Some("scissors"), "Trim", false).on_click(
                                 cx.listener(|this, _, window, cx| this.save_trim(window, cx)),
                             ))
@@ -1478,7 +1471,7 @@ impl Shell {
     fn presentation_list(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let tiles = self.presentations.iter().map(|(id, item)| {
             let (id, shown) = (*id, item.clone());
-            tile(("presentation", id as usize), "presentation", item, false)
+            tile(("presentation", id as usize), "presentation", item, self.state.read(cx).ratio, false)
                 .child(
                     div()
                         .flex()
@@ -1544,14 +1537,14 @@ impl Shell {
             let current = state.theme == index;
             div()
                 .id(("theme", index))
-                .w(px(176.0))
+                .w(sized(state.ratio.width_at(TILE)))
                 .cursor_pointer()
                 .child(
                     div()
-                        .h(px(99.0))
+                        .h(sized(TILE))
                         .border_2()
                         .border_color(rgb(if current { palette().accent } else { palette().line }))
-                        .child(slide_view(Some(slide), theme.clone())),
+                        .child(slide_view(Some(slide), theme.clone(), state.ratio)),
                 )
                 .child(div().pt_1().text_sm().truncate().child(theme.name.clone()))
                 .on_click(cx.listener(move |this, _, window, cx| {
@@ -1604,74 +1597,135 @@ impl Shell {
         let names: Vec<String> =
             self.state.read(cx).themes.iter().map(|theme| theme.name.clone()).collect();
         let cards = displays.into_iter().enumerate().map(|(index, display)| {
-            let Display { key, display, operator, setup } = display;
+            let Display { key, display, operator, role, setup } = display;
             let size = display.bounds().size;
             let (width, height) = (f32::from(size.width), f32::from(size.height));
             let mut title = format!("Screen {}  ·  {width:.0} × {height:.0}", index + 1);
             if let Some(socket) = output::socket(&display) {
                 title += &format!("  ·  {socket}");
             }
-            let role = |id: &'static str, glyph, label, role: Role| {
-                let (key, setup) = (key.clone(), setup.clone());
-                button((id, index), Some(glyph), label, setup.role == role).on_click(cx.listener(
-                    move |this, _, window, cx| {
-                        let setup = ScreenSetup { role, ..setup.clone() };
-                        this.configure(window, cx, |state| {
-                            state.screens.insert(key.clone(), setup);
-                        })
-                    },
-                ))
+            // Every choice on the card changes one thing and keeps the others.
+            let choose = |change: Box<dyn Fn(&mut ScreenSetup)>| {
+                let key = key.clone();
+                cx.listener(move |this: &mut Self, _: &ClickEvent, window, cx| {
+                    this.configure(window, cx, |state| {
+                        change(state.screens.entry(key.clone()).or_default())
+                    })
+                })
             };
-            let theme = |at: usize, label: String, theme: Option<String>| {
-                let (key, setup) = (key.clone(), setup.clone());
-                let on = setup.theme == theme;
-                row(("screen-theme", index * 1000 + at), on).child(label).on_click(cx.listener(
-                    move |this, _, window, cx| {
-                        let setup = ScreenSetup { theme: theme.clone(), ..setup.clone() };
-                        this.configure(window, cx, |state| {
-                            state.screens.insert(key.clone(), setup);
-                        })
-                    },
-                ))
+            let role_button = |id: &'static str, glyph, label, new: Role| {
+                button((id, index), Some(glyph), label, role == new)
+                    .on_click(choose(Box::new(move |setup| setup.role = Some(new))))
+            };
+            let shape = |id: &'static str, label: String, new: Option<Ratio>| {
+                button((id, index), None, label, setup.ratio == new)
+                    .on_click(choose(Box::new(move |setup| setup.ratio = new)))
+            };
+            let look = |at: usize, label: String, theme: Option<String>| {
+                row(("screen-theme", index * 1000 + at), setup.theme == theme)
+                    .child(label)
+                    .on_click(choose(Box::new(move |setup| setup.theme = theme.clone())))
             };
             let note = match (operator, alone) {
                 (true, true) => "The only screen: the output opens in a window",
                 (true, false) => "Your screen: the output opens in a window",
                 _ => "The output fills this screen",
             };
+            let caption = |text: &'static str| {
+                div().text_xs().text_color(rgb(palette().muted)).child(text)
+            };
+            // Beside the choices, so all of them fit into a low window.
+            let setting = |name: &'static str| {
+                let name = caption(name).w(sized(66.0)).flex_none();
+                div().flex().flex_none().items_center().gap_1().child(name)
+            };
+            let level = setup.brightness;
+            let brighter = |id: &'static str, glyph, tip, new: Brightness| {
+                icon_button((id, index), glyph, tip, false)
+                    .when(new == level, |this| this.opacity(0.4))
+                    .on_click(choose(Box::new(move |setup| setup.brightness = new)))
+            };
+            let audience = role == Role::Audience;
+            let own = Ratio::of(display.bounds().size);
             div()
-                .w(px(330.0))
+                .w(sized(if audience { 560.0 } else { 330.0 }))
                 .h_full()
                 .flex_none()
                 .flex()
-                .flex_col()
-                .gap_2()
+                .gap_3()
                 .p_3()
                 .rounded(CORNER * 2.0)
                 .border_1()
                 .border_color(rgb(palette().line))
                 .bg(rgb(palette().base))
-                .child(div().font_weight(FontWeight::SEMIBOLD).child(title))
-                .child(div().text_xs().text_color(rgb(palette().muted)).child(note))
                 .child(
                     div()
+                        .id(("screen-setup", index))
+                        .flex_1()
+                        .min_w_0()
+                        .h_full()
                         .flex()
-                        .gap_1()
-                        .child(role("role-off", "monitor-off", "Off", Role::Off))
-                        .child(role("role-audience", "users", "Audience", Role::Audience))
-                        .child(role("role-stage", "mic-vocal", "Stage", Role::Stage)),
+                        .flex_col()
+                        .gap_1p5()
+                        .overflow_y_scroll()
+                        .child(div().font_weight(FontWeight::SEMIBOLD).child(title))
+                        .child(div().text_xs().text_color(rgb(palette().muted)).child(note))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_none()
+                                .gap_1()
+                                .child(role_button("role-off", "monitor-off", "Off", Role::Off))
+                                .child(role_button("role-audience", "users", "Audience", Role::Audience))
+                                .child(role_button("role-stage", "mic-vocal", "Stage", Role::Stage)),
+                        )
+                        .when(audience, |this| {
+                            this.child(
+                                    setting("Shape")
+                                        .child(shape("shape-own", format!("Auto ({})", own.label()), None)
+                                            .tooltip(tip_of("Follows the shape of this screen")))
+                                        .child(shape("shape-wide", "16:9".into(), Some(Ratio::Wide)))
+                                        .child(shape("shape-standard", "4:3".into(), Some(Ratio::Standard))),
+                                )
+                                .child(
+                                    setting("Brightness")
+                                        .child(brighter("darker", "minus", "Darker", level.step(false)))
+                                        .child(
+                                            div().w(sized(52.0)).text_sm().text_center()
+                                                .child(format!("{} %", level.percent())),
+                                        )
+                                        .child(brighter("brighter", "plus", "Brighter, for a weak projector", level.step(true)))
+                                        .when(level != Brightness::default(), |this| {
+                                            let normal = choose(Box::new(|setup| {
+                                                setup.brightness = Brightness::default()
+                                            }));
+                                            this.child(button(("normal", index), None, "Normal", false)
+                                                .on_click(normal))
+                                        }),
+                                )
+                        }),
                 )
-                .when(setup.role == Role::Audience, |this| {
-                    this.child(div().text_xs().text_color(rgb(palette().muted)).child("Look")).child(
+                .when(audience, |this| {
+                    this.child(
                         div()
-                            .id(("screen-themes", index))
-                            .flex_1()
-                            .min_h_0()
-                            .overflow_y_scroll()
-                            .child(theme(0, "Theme of each item".into(), None))
-                            .children(names.iter().enumerate().map(|(at, name)| {
-                                theme(at + 1, name.clone(), Some(name.clone()))
-                            })),
+                            .w(sized(200.0))
+                            .flex_none()
+                            .h_full()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(caption("Look"))
+                            .child(
+                                div()
+                                    .id(("screen-themes", index))
+                                    .flex_1()
+                                    .min_h_0()
+                                    .overflow_y_scroll()
+                                    .child(look(0, "Theme of each item".into(), None))
+                                    .children(names.iter().enumerate().map(|(at, name)| {
+                                        look(at + 1, name.clone(), Some(name.clone()))
+                                    })),
+                            ),
                     )
                 })
         });
@@ -1692,7 +1746,15 @@ struct Display {
     key: String,
     display: std::rc::Rc<dyn PlatformDisplay>,
     operator: bool,
+    /// The one that was chosen, or else the usual one here.
+    role: Role,
     setup: ScreenSetup,
+}
+
+impl Display {
+    fn ratio(&self) -> Ratio {
+        self.setup.ratio.unwrap_or_else(|| Ratio::of(self.display.bounds().size))
+    }
 }
 
 /// Prepares a file for the library. Slow; not for the main thread.
@@ -1728,24 +1790,28 @@ fn grid(id: &'static str) -> Stateful<Div> {
         .overflow_y_scroll()
 }
 
+/// Height of a thumbnail.
+const TILE: f32 = 99.0;
+
 /// A thumbnail of an item's first slide with its title.
 fn tile(
     id: impl Into<ElementId>,
     glyph: &'static str,
     item: &Item,
+    ratio: Ratio,
     selected: bool,
 ) -> Stateful<Div> {
     let border = if selected { palette().accent } else { palette().line };
     div()
         .id(id)
-        .w(px(176.0))
+        .w(sized(ratio.width_at(TILE)))
         .cursor_pointer()
         .child(
             div()
-                .h(px(99.0))
+                .h(sized(TILE))
                 .border_2()
                 .border_color(rgb(border))
-                .child(slide_view(item.slides.first().cloned(), item.theme.clone())),
+                .child(slide_view(item.slides.first().cloned(), item.theme.clone(), ratio)),
         )
         .child(
             div()
@@ -1791,7 +1857,7 @@ impl Render for Shell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let (schedule, library, _) = self.start;
         let library = library.map(px).unwrap_or_else(|| {
-            (window.viewport_size().height * 0.38).clamp(px(200.0), px(360.0))
+            (window.viewport_size().height * 0.38).clamp(sized(200.0), sized(360.0))
         });
         let content = match &self.song_editor {
             Some((editor, _)) => editor.clone().into_any_element(),

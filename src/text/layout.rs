@@ -85,20 +85,29 @@ fn largest_scale(low: f32, high: f32, mut good: impl FnMut(f32) -> bool) -> Opti
     found
 }
 
-/// The largest scale, up to 1, at which the document fits the box. With
+/// The largest scale, up to `most`, at which the document fits the box. With
 /// `keep_lines`, song lines that would wrap by a word or two make the text a
 /// little smaller instead, unless someone chose its size.
 pub fn fit_scale(
     document: &Document,
-    width: f32,
-    height: f32,
+    (width, height): (f32, f32),
+    most: f32,
     keep_lines: bool,
     mut measure_at: impl FnMut(f32, &Document, f32) -> Layout,
 ) -> f32 {
     /// Smaller than this nobody could read it anyway.
     const LEAST: f32 = 0.2;
-    let scale = largest_scale(LEAST, 1.0, |scale| measure_at(scale, document, width).height <= height)
-        .unwrap_or(LEAST);
+    let mut scale =
+        largest_scale(LEAST, 1.0, |scale| measure_at(scale, document, width).height <= height)
+            .unwrap_or(LEAST);
+    if scale == 1.0 && most > 1.0 {
+        // Growing may wrap a line, but never tear a word apart.
+        let good = |scale| {
+            let layout = measure_at(scale, document, width);
+            layout.height <= height && !layout.breaks_words(document)
+        };
+        scale = largest_scale(1.0, most, good).unwrap_or(1.0);
+    }
     let lines = document.paragraphs.len();
     let mut spans = document.paragraphs.iter().flat_map(|paragraph| &paragraph.spans);
     if !keep_lines || lines < 2 || spans.any(|span| span.style.size.is_some()) {
@@ -319,6 +328,15 @@ fn split_long_words(
 }
 
 impl Layout {
+    /// Whether a word was too long for its line and goes on in the next.
+    fn breaks_words(&self, document: &Document) -> bool {
+        self.lines.iter().any(|line| {
+            let (before, after) = document.paragraphs[line.paragraph].text.split_at(line.range.end);
+            let open = |c: Option<char>| c.is_some_and(|c| c != ' ' && c != '\t');
+            open(before.chars().next_back()) && open(after.chars().next())
+        })
+    }
+
     pub fn line_index(&self, position: Position) -> usize {
         // The end of a wrapped line and the start of the next share an offset;
         // the caret belongs to the later line.
@@ -422,15 +440,32 @@ mod tests {
     #[test]
     fn song_lines_shrink_a_little_rather_than_wrap() {
         let mut song = doc("aaa bbb ccc\nddd", Align::Center);
-        let scale = fit_scale(&song, 100.0, 500.0, true, scaled);
+        let scale = fit_scale(&song, (100.0, 500.0), 1.0, true, scaled);
         assert!((0.88..=100.0 / 110.0).contains(&scale), "{scale}");
         // Too long to rescue, a chosen size, and prose all stay as they are.
-        assert_eq!(fit_scale(&song, 70.0, 500.0, true, scaled), 1.0);
+        assert_eq!(fit_scale(&song, (70.0, 500.0), 1.0, true, scaled), 1.0);
         let prose = doc("aaa bbb ccc", Align::Center);
-        assert_eq!(fit_scale(&prose, 100.0, 500.0, true, scaled), 1.0);
+        assert_eq!(fit_scale(&prose, (100.0, 500.0), 1.0, true, scaled), 1.0);
         let style = SpanStyle { size: Some(20.0), ..SpanStyle::default() };
         song.paragraphs[0].spans = vec![crate::text::model::Span { len: 11, style }];
-        assert_eq!(fit_scale(&song, 100.0, 500.0, true, scaled), 1.0);
+        assert_eq!(fit_scale(&song, (100.0, 500.0), 1.0, true, scaled), 1.0);
+    }
+
+    #[test]
+    fn text_grows_into_a_larger_box_without_tearing_words() {
+        let fit = |text: &str, height: f32| {
+            fit_scale(&doc(text, Align::Center), (100.0, height), 1.5, true, scaled)
+        };
+        assert_eq!(fit("aaa\nbbb", 500.0), 1.5);
+        // Two lines of 20 points each, then the box is full.
+        assert!((1.24..=1.25).contains(&fit("aaa\nbbb", 50.0)));
+        // Eight letters of ten points can only grow to the width of the box.
+        assert!((1.24..=1.25).contains(&fit("abcdefgh\nb", 500.0)));
+        // Lines stay whole at a small price, but not at a large one.
+        assert!((1.41..=1.43).contains(&fit("aaa bbb\nccc", 500.0)));
+        assert_eq!(fit("aaa bbb ccc\nddd", 500.0), 1.5);
+        assert_eq!(fit("aaaaaaaaaaaa", 500.0), 1.0);
+        assert!(fit("aaa\nbbb", 20.0) <= 0.5);
     }
 
     #[test]
@@ -515,8 +550,8 @@ mod tests {
             out.height *= scale;
             out
         };
-        assert_eq!(fit_scale(&doc, 100.0, 80.0, true, at), 1.0);
-        let scale = fit_scale(&doc, 100.0, 40.0, true, at);
+        assert_eq!(fit_scale(&doc, (100.0, 80.0), 1.0, true, at), 1.0);
+        let scale = fit_scale(&doc, (100.0, 40.0), 1.0, true, at);
         assert!(scale <= 0.5 && scale > 0.48, "{scale}");
     }
 }

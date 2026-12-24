@@ -15,6 +15,8 @@ ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 MinVersion=10.0.17763
 OutputBaseFilename=OpenShow-{#Version}-windows-x86_64-setup
+; Tells Windows at once that .openshow files belong to OpenShow.
+ChangesAssociations=yes
 SetupIconFile=openshow.ico
 UninstallDisplayIcon={app}\bin\OpenShow.exe
 Compression=lzma2
@@ -30,6 +32,13 @@ Type: filesandordirs; Name: "{app}\lib\gstreamer-1.0"
 
 [Files]
 Source: "{#Source}\*"; DestDir: "{app}"; Flags: recursesubdirs ignoreversion
+
+[Registry]
+Root: HKA; Subkey: "Software\Classes\.openshow"; ValueType: string; ValueName: ""; ValueData: "OpenShow.Schedule"; Flags: uninsdeletevalue uninsdeletekeyifempty
+Root: HKA; Subkey: "Software\Classes\.openshow\OpenWithProgids"; ValueType: string; ValueName: "OpenShow.Schedule"; ValueData: ""; Flags: uninsdeletevalue uninsdeletekeyifempty
+Root: HKA; Subkey: "Software\Classes\OpenShow.Schedule"; ValueType: string; ValueName: ""; ValueData: "OpenShow schedule"; Flags: uninsdeletekey
+Root: HKA; Subkey: "Software\Classes\OpenShow.Schedule\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: "{app}\bin\OpenShow.exe,0"
+Root: HKA; Subkey: "Software\Classes\OpenShow.Schedule\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\bin\OpenShow.exe"" ""%1"""
 
 [Icons]
 Name: "{group}\OpenShow"; Filename: "{app}\bin\OpenShow.exe"

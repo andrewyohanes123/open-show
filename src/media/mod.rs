@@ -3,6 +3,7 @@
 pub mod look;
 mod pdf;
 pub mod player;
+pub mod tone;
 
 use crate::db::data_dir;
 use anyhow::{Context as _, Result, bail, ensure};

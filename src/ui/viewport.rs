@@ -1,7 +1,7 @@
 //! Which part of a page is seen, and how large: zooming and moving around.
 //! Positions are in pixels from the top left corner of the view.
 
-use crate::text::paint::{SLIDE_HEIGHT, SLIDE_WIDTH};
+use crate::{slide::Ratio, text::paint::SLIDE_WIDTH};
 
 pub const LEAST: f32 = 0.25;
 pub const MOST: f32 = 4.0;
@@ -16,7 +16,8 @@ pub struct Viewport {
     pub y: f32,
     width: f32,
     height: f32,
-    /// Slides are of one size, but a long song makes its page longer.
+    ratio: Ratio,
+    /// That of a slide, but a long song makes its page longer.
     page_height: f32,
     /// Follows the size of the view until a zoom is chosen.
     pub fit: bool,
@@ -24,8 +25,9 @@ pub struct Viewport {
 
 impl Default for Viewport {
     fn default() -> Self {
-        let page_height = SLIDE_HEIGHT;
-        Self { zoom: 1.0, x: 0.0, y: 0.0, width: 0.0, height: 0.0, page_height, fit: true }
+        let ratio = Ratio::default();
+        let page_height = ratio.height();
+        Self { zoom: 1.0, x: 0.0, y: 0.0, width: 0.0, height: 0.0, ratio, page_height, fit: true }
     }
 }
 
@@ -36,9 +38,10 @@ impl Viewport {
 
     /// Takes a new size of the view or the page. Returns whether that changed
     /// anything.
-    pub fn resize(&mut self, width: f32, height: f32, page_height: f32) -> bool {
+    pub fn resize(&mut self, width: f32, height: f32, ratio: Ratio, page_height: f32) -> bool {
         let before = *self;
-        (self.width, self.height, self.page_height) = (width, height, page_height);
+        (self.width, self.height) = (width, height);
+        (self.ratio, self.page_height) = (ratio, page_height);
         if self.fit {
             self.fit_page();
         } else {
@@ -51,7 +54,7 @@ impl Viewport {
     pub fn fit_page(&mut self) {
         self.fit = true;
         let across = (self.width - 2.0 * EDGE) / SLIDE_WIDTH;
-        let down = (self.height - 2.0 * EDGE) / SLIDE_HEIGHT;
+        let down = (self.height - 2.0 * EDGE) / self.ratio.height();
         self.zoom = across.min(down).clamp(LEAST, MOST);
         self.y = EDGE;
         self.keep_in_view();
@@ -94,11 +97,13 @@ impl Viewport {
 
 #[cfg(test)]
 mod tests {
-    use super::{EDGE, LEAST, MOST, SLIDE_HEIGHT, SLIDE_WIDTH, Viewport};
+    use super::{EDGE, LEAST, MOST, Ratio, SLIDE_WIDTH, Viewport};
+
+    const SLIDE_HEIGHT: f32 = 540.0;
 
     fn view(width: f32, height: f32) -> Viewport {
         let mut view = Viewport::default();
-        view.resize(width, height, SLIDE_HEIGHT);
+        view.resize(width, height, Ratio::Wide, SLIDE_HEIGHT);
         view
     }
 
@@ -107,9 +112,16 @@ mod tests {
         let mut view = view(960.0 + 2.0 * EDGE, 2000.0);
         assert_eq!((view.zoom, view.x), (1.0, EDGE));
         assert!((view.y * 2.0 + SLIDE_HEIGHT - 2000.0).abs() < 0.01);
-        assert!(view.resize(480.0 + 2.0 * EDGE, 2000.0, SLIDE_HEIGHT));
+        assert!(view.resize(480.0 + 2.0 * EDGE, 2000.0, Ratio::Wide, SLIDE_HEIGHT));
         assert_eq!(view.zoom, 0.5);
-        assert!(!view.resize(480.0 + 2.0 * EDGE, 2000.0, SLIDE_HEIGHT));
+        assert!(!view.resize(480.0 + 2.0 * EDGE, 2000.0, Ratio::Wide, SLIDE_HEIGHT));
+    }
+
+    #[test]
+    fn a_higher_slide_fits_too() {
+        let mut view = view(2000.0, 720.0 + 2.0 * EDGE);
+        assert!(view.resize(2000.0, 720.0 + 2.0 * EDGE, Ratio::Standard, 720.0));
+        assert_eq!((view.zoom, view.y), (1.0, EDGE));
     }
 
     #[test]

@@ -11,38 +11,52 @@ fn find(path: &mut PathBuf, folders: &[&Path]) {
     if path.is_file() {
         return;
     }
-    // Windows and Linux each have to understand the paths of the other.
-    let text = path.to_string_lossy();
-    let name = text.rsplit(['/', '\\']).next().unwrap_or_default();
-    let found = folders.iter().map(|folder| folder.join(name)).find(|file| file.is_file());
+    let name = name_of(path);
+    let found = folders.iter().map(|folder| folder.join(&name)).find(|file| file.is_file());
     if let Some(found) = found {
         *path = found;
     }
 }
 
-fn find_media(media: &mut Media, folders: &[&Path]) {
-    find(&mut media.path, folders);
+fn in_media(media: &mut Media, visit: &mut impl FnMut(&mut PathBuf)) {
+    visit(&mut media.path);
     if let Some(poster) = &mut media.poster {
-        find(poster, folders);
+        visit(poster);
+    }
+}
+
+fn in_theme(theme: &mut Theme, visit: &mut impl FnMut(&mut PathBuf)) {
+    if let Some(media) = &mut theme.media {
+        in_media(media, visit);
+    }
+}
+
+/// Visits the path of every file that an item shows.
+pub fn in_item(item: &mut Item, visit: &mut impl FnMut(&mut PathBuf)) {
+    in_theme(&mut item.theme, visit);
+    for slide in &mut item.slides {
+        if let Some(media) = &mut slide.media {
+            in_media(media, visit);
+        }
+        for object in &mut slide.objects {
+            if let Content::Picture { path } = &mut object.content {
+                visit(path);
+            }
+        }
     }
 }
 
 pub fn find_in_theme(theme: &mut Theme, folders: &[&Path]) {
-    if let Some(media) = &mut theme.media {
-        find_media(media, folders);
-    }
+    in_theme(theme, &mut |path| find(path, folders));
 }
 
 pub fn find_in_item(item: &mut Item, folders: &[&Path]) {
-    find_in_theme(&mut item.theme, folders);
-    for slide in &mut item.slides {
-        if let Some(media) = &mut slide.media {
-            find_media(media, folders);
-        }
-        for object in &mut slide.objects {
-            if let Content::Picture { path } = &mut object.content {
-                find(path, folders);
-            }
-        }
-    }
+    in_item(item, &mut |path| find(path, folders));
+}
+
+/// The name of a file from any kind of computer. Windows and Linux each have
+/// to understand the paths of the other.
+pub fn name_of(path: &Path) -> String {
+    let text = path.to_string_lossy();
+    text.rsplit(['/', '\\']).next().unwrap_or_default().to_owned()
 }

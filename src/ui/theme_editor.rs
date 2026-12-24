@@ -120,7 +120,7 @@ impl Render for ThemeEditor {
                 .gap_1()
                 .h_9()
                 .text_sm()
-                .child(div().w(px(88.0)).flex_none().text_color(rgb(palette().muted)).child(label))
+                .child(div().w(sized(88.0)).flex_none().text_color(rgb(palette().muted)).child(label))
         };
         let step = |id: &'static str, label, change: fn(&mut Theme)| {
             button(id, None, label, false)
@@ -130,7 +130,7 @@ impl Render for ThemeEditor {
         let still = theme.motion.is_none() && theme.media.is_none();
         div()
             .id("theme-editor")
-            .w(px(372.0))
+            .w(sized(372.0))
             .h_full()
             .flex_none()
             .px_3()

@@ -78,7 +78,7 @@ impl Shell {
     pub(super) fn alerts_dialog(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let state = self.state.read(cx);
         let shown = AlertTarget::ALL.map(|target| (target, target.text(state).cloned()));
-        let stage = state.screens.values().any(|setup| setup.role == Role::Stage);
+        let stage = state.screens.values().any(|setup| setup.role() == Role::Stage);
         let targets = AlertTarget::ALL.into_iter().map(|target| {
             button(target.label(), Some(target.glyph()), target.label(), self.alert_target == target)
                 .on_click(cx.listener(move |this, _, window, cx| {

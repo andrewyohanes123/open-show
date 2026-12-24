@@ -1,6 +1,6 @@
 //! Video and sound playback through GStreamer.
 
-use super::Media;
+use super::{Media, tone::Tone};
 use anyhow::{Context as _, Result, bail, ensure};
 use gpui_kit::{Context, RenderImage, SharedString, Task};
 use gstreamer::{self as gst, prelude::*};
@@ -15,7 +15,21 @@ use std::{
 
 const TICK: Duration = Duration::from_millis(25);
 
-type Latest = Arc<Mutex<Option<gst::Sample>>>;
+/// A picture for each tone the screens need.
+type Pictures = Vec<(Tone, image::RgbaImage)>;
+
+/// What the thread that decodes and the window share.
+#[derive(Default)]
+struct Shared {
+    tones: Vec<Tone>,
+    /// The newest frame, until the window takes it.
+    latest: Option<Pictures>,
+    /// The frame it was made from, in case another tone is needed while the
+    /// video stands still.
+    sample: Option<gst::Sample>,
+}
+
+type Latest = Arc<Mutex<Shared>>;
 
 /// Stops the pipeline when dropped, whatever ended the playback.
 struct Pipeline(gst::Element);
@@ -90,6 +104,23 @@ fn pixels(sample: &gst::Sample) -> Option<image::RgbaImage> {
     image::RgbaImage::from_raw(info.width(), info.height(), out)
 }
 
+/// The frame in each tone. Slow enough to matter; not for the main thread
+/// while a video is running.
+fn toned(sample: &gst::Sample, tones: &[Tone]) -> Option<Pictures> {
+    let plain = pixels(sample)?;
+    let mut pictures = Vec::with_capacity(tones.len());
+    let (last, others) = tones.split_last()?;
+    for tone in others {
+        let mut picture = plain.clone();
+        tone.apply(&mut picture);
+        pictures.push((*tone, picture));
+    }
+    let mut picture = plain;
+    last.apply(&mut picture);
+    pictures.push((*last, picture));
+    Some(pictures)
+}
+
 /// Saves a frame from shortly after the start, as many clips open on black.
 pub fn save_poster(video: &Path, poster: &Path) -> Result<()> {
     gst::init()?;
@@ -113,7 +144,8 @@ pub struct Player {
     pub media: Media,
     /// Backgrounds repeat; a clip shown for itself plays once and holds.
     pub looping: bool,
-    pub frame: Option<Arc<RenderImage>>,
+    /// The current frame in every tone the screens need.
+    frames: Vec<(Tone, Arc<RenderImage>)>,
     pub error: Option<SharedString>,
     pipeline: Option<Pipeline>,
     latest: Latest,
@@ -124,8 +156,8 @@ pub struct Player {
 }
 
 impl Player {
-    pub fn new(media: Media, looping: bool, cx: &mut Context<Self>) -> Self {
-        let latest = Latest::default();
+    pub fn new(media: Media, looping: bool, tones: Vec<Tone>, cx: &mut Context<Self>) -> Self {
+        let latest = Arc::new(Mutex::new(Shared { tones, ..Shared::default() }));
         let (pipeline, error) = match start(&media, looping, &latest) {
             Ok(pipeline) => (Some(pipeline), None),
             Err(error) => (None, Some(format!("{error:#}").into())),
@@ -140,7 +172,7 @@ impl Player {
         });
         // Frames live in the GPU atlas until they are dropped explicitly.
         cx.on_release(|this, cx| {
-            if let Some(frame) = this.frame.take() {
+            for (_, frame) in this.frames.drain(..) {
                 cx.drop_image(frame, None);
             }
         })
@@ -148,7 +180,7 @@ impl Player {
         Self {
             media,
             looping,
-            frame: None,
+            frames: Vec::new(),
             error,
             pipeline,
             latest,
@@ -157,6 +189,36 @@ impl Player {
             paused: false,
             _tick: tick,
         }
+    }
+
+    pub fn frame(&self, tone: Tone) -> Option<Arc<RenderImage>> {
+        self.frames.iter().find(|(own, _)| *own == tone).map(|(_, frame)| frame.clone())
+    }
+
+    /// Chooses the tones the screens need from now on.
+    pub fn set_tones(&mut self, tones: Vec<Tone>, cx: &mut Context<Self>) {
+        let Ok(mut shared) = self.latest.lock() else { return };
+        if shared.tones == tones {
+            return;
+        }
+        // The next frame may take a while, or never come if this is paused.
+        let pictures = shared.sample.as_ref().and_then(|sample| toned(sample, &tones));
+        shared.tones = tones;
+        shared.latest = None;
+        drop(shared);
+        if let Some(pictures) = pictures {
+            self.show(pictures, cx);
+        }
+    }
+
+    fn show(&mut self, pictures: Pictures, cx: &mut Context<Self>) {
+        // The sink delivers BGRA, which is what GPUI stores.
+        let frame = |picture| Arc::new(RenderImage::new(smallvec![image::Frame::new(picture)]));
+        let frames = pictures.into_iter().map(|(tone, picture)| (tone, frame(picture))).collect();
+        for (_, old) in std::mem::replace(&mut self.frames, frames) {
+            cx.drop_image(old, None);
+        }
+        cx.notify();
     }
 
     pub fn paused(&self) -> bool {
@@ -223,14 +285,9 @@ impl Player {
                 cx.notify();
             }
         }
-        let sample = self.latest.lock().ok().and_then(|mut latest| latest.take());
-        if let Some(picture) = sample.as_ref().and_then(pixels) {
-            // The sink delivers BGRA, which is what GPUI stores.
-            let frame = Arc::new(RenderImage::new(smallvec![image::Frame::new(picture)]));
-            if let Some(old) = self.frame.replace(frame) {
-                cx.drop_image(old, None);
-            }
-            cx.notify();
+        let pictures = self.latest.lock().ok().and_then(|mut shared| shared.latest.take());
+        if let Some(pictures) = pictures {
+            self.show(pictures, cx);
         }
     }
 }
@@ -243,8 +300,15 @@ fn start(media: &Media, looping: bool, latest: &Latest) -> Result<Pipeline> {
         AppSinkCallbacks::builder()
             .new_sample(move |sink| {
                 let sample = sink.pull_sample().map_err(|_| gst::FlowError::Eos)?;
-                if let Ok(mut latest) = latest.lock() {
-                    *latest = Some(sample);
+                let Ok(tones) = latest.lock().map(|shared| shared.tones.clone()) else {
+                    return Ok(gst::FlowSuccess::Ok);
+                };
+                // Not while the lock is held, or the window would wait for it.
+                let pictures = toned(&sample, &tones);
+                if let Ok(mut shared) = latest.lock() {
+                    // The tones may have changed since.
+                    shared.latest = pictures.filter(|_| shared.tones == tones);
+                    shared.sample = Some(sample);
                 }
                 Ok(gst::FlowSuccess::Ok)
             })

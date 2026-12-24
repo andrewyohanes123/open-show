@@ -17,11 +17,11 @@ use crate::{
     import::song_file,
     media::{self, MediaKind},
     object::{Content, Frame, Object, Shape},
-    slide::{Element, Slide, Theme, slide_view, words_in},
+    slide::{Element, Ratio, Slide, Theme, slide_view, words_in},
     text::{
         editor::{Caret, EditorEvent, RichEditor},
         model::{Align, Document, Vertical},
-        paint::{SLIDE_HEIGHT, SLIDE_WIDTH, TextArea},
+        paint::{SLIDE_WIDTH, TextArea},
         ruler::Ruler,
     },
 };
@@ -50,6 +50,7 @@ pub enum SongEditorEvent {
     /// The song with its parts, or the slides of a presentation of that name.
     Save(Box<Song>, Vec<Slide>, Target),
     Cancel,
+    CloseWindow,
 }
 
 /// A state undo can return to.
@@ -70,6 +71,8 @@ pub struct SongEditor {
     /// Edits free slides rather than the parts of a song.
     deck: bool,
     theme: Theme,
+    /// That of the screens. Slides of a presentation have their own.
+    screen: Ratio,
     current: usize,
     selected: Option<Element>,
     /// The selected element's text is in `editor` and takes the keyboard.
@@ -107,11 +110,12 @@ const UNDO_LIMIT: usize = 200;
 
 impl SongEditor {
     /// Edits `slides` of a presentation or, without them, the parts of a song.
+    /// `screen` is what new slides are made for.
     pub fn new(
         song: Song,
         slides: Option<Vec<Slide>>,
         target: Target,
-        theme: Theme,
+        (theme, screen): (Theme, Ratio),
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -124,9 +128,11 @@ impl SongEditor {
         let mut slides = slides.unwrap_or_else(|| song.sections.iter().map(part).collect());
         if slides.is_empty() {
             let label = if deck { "Slide 1" } else { "Verse 1" };
-            slides.push(Slide { label: label.into(), ..Slide::default() });
+            let ratio = if deck { screen } else { Ratio::default() };
+            slides.push(Slide { label: label.into(), ratio, ..Slide::default() });
         }
-        let area = words_in(slides[0].words_area(&theme));
+        let ratio = if deck { slides[0].ratio } else { screen };
+        let area = words_in(slides[0].words_area(&theme, ratio), ratio);
         let editor = cx.new(|cx| {
             let mut editor = RichEditor::new(Document::default(), theme.text(), area, cx);
             editor.shadow = theme.shadow;
@@ -190,6 +196,7 @@ impl SongEditor {
             target,
             deck,
             theme,
+            screen,
             current: 0,
             selected: None,
             editing: false,
@@ -215,18 +222,46 @@ impl SongEditor {
         };
         this.open_slide(0, window, cx);
         // A menu gives the keyboard back to the window once it has closed.
-        cx.on_next_frame(window, |this, window, cx| {
-            if this.editing {
-                window.focus(&this.editor.focus_handle(cx), cx);
-            } else {
-                window.focus(&this.canvas, cx);
-            }
-        });
+        cx.on_next_frame(window, |this, window, cx| this.take_focus(window, cx));
         this
+    }
+
+    /// Gives the keyboard to whatever is being edited.
+    pub fn take_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.editing {
+            window.focus(&self.editor.focus_handle(cx), cx);
+        } else {
+            window.focus(&self.canvas, cx);
+        }
     }
 
     fn slide(&self) -> &Slide {
         &self.slides[self.current]
+    }
+
+    /// The proportions of the slide on the canvas.
+    fn ratio(&self) -> Ratio {
+        self.ratio_of(self.slide())
+    }
+
+    fn ratio_of(&self, slide: &Slide) -> Ratio {
+        if self.deck { slide.ratio } else { self.screen }
+    }
+
+    /// Changes the whole presentation to other proportions.
+    fn set_ratio(&mut self, ratio: Ratio, window: &mut Window, cx: &mut Context<Self>) {
+        if self.slides.iter().all(|slide| slide.ratio == ratio) {
+            return;
+        }
+        self.remember(cx);
+        for slide in &mut self.slides {
+            let picture = slide.media.as_ref().and_then(|media| media.still());
+            let picture = picture.and_then(|path| image::image_dimensions(path).ok());
+            let picture = picture.map(|(width, height)| size(width as f32, height as f32));
+            slide.set_ratio(&self.theme, ratio, picture);
+        }
+        self.view.fit_page();
+        self.zoomed(window, cx);
     }
 
     fn slide_mut(&mut self) -> &mut Slide {
@@ -253,14 +288,14 @@ impl SongEditor {
                     self.keep_text(window, cx);
                 }
                 let label = self.free_label(rest.to_plain().trim().is_empty());
-                self.insert_slide(Slide { label, document: rest, ..Slide::default() }, window, cx);
+                self.insert_slide(self.new_slide(label, rest), window, cx);
             }
             EditorEvent::NameSlide if self.selected == Some(Element::Words) => {
                 self.remember(cx);
                 let (label, rest) = editor.update(cx, |editor, cx| editor.take_line(cx));
                 self.keep_text(window, cx);
                 let label = if label.is_empty() { self.free_label(true) } else { label };
-                self.insert_slide(Slide { label, document: rest, ..Slide::default() }, window, cx);
+                self.insert_slide(self.new_slide(label, rest), window, cx);
             }
             EditorEvent::NameSlide => {}
         }
@@ -271,12 +306,13 @@ impl SongEditor {
         let (true, Some(element)) = (self.editing, self.selected) else { return };
         let editor = self.editor.read(cx);
         let (document, height) = (editor.document().clone(), editor.natural_height(window));
+        let bottom = self.ratio().height();
         let slide = &mut self.slides[self.current];
         slide.set_document(element, document);
         // A text box grows with its text as long as there is room below it.
         if let Element::Object(index) = element {
             let frame = &mut slide.objects[index].frame;
-            frame.height = frame.height.max(height.min(SLIDE_HEIGHT - frame.y));
+            frame.height = frame.height.max(height.min(bottom - frame.y));
         }
         cx.notify();
     }
@@ -336,7 +372,7 @@ impl SongEditor {
     /// Where an element is on the page. The words of a song may need more room
     /// than a slide has; they are spread over several slides later.
     fn frame(&self, element: Element, window: &Window, cx: &App) -> Frame {
-        let mut frame = self.slide().frame(element, &self.theme);
+        let mut frame = self.slide().frame(element, &self.theme, self.ratio());
         if !self.deck && self.editing {
             frame.height = frame.height.max(self.editor.read(cx).natural_height(window));
         }
@@ -345,7 +381,7 @@ impl SongEditor {
 
     fn text_area(&self, element: Element, frame: Frame) -> TextArea {
         match element {
-            Element::Words => words_in(frame),
+            Element::Words => words_in(frame, self.ratio()),
             Element::Object(index) => self.slide().objects[index].text_area(),
         }
     }
@@ -416,6 +452,11 @@ impl SongEditor {
         (1..).map(|number| format!("{name} {number}")).find(|label| !taken(label)).unwrap()
     }
 
+    /// Another slide of the same proportions.
+    fn new_slide(&self, label: String, document: Document) -> Slide {
+        Slide { label, document, ratio: self.slide().ratio, ..Slide::default() }
+    }
+
     fn insert_slide(&mut self, slide: Slide, window: &mut Window, cx: &mut Context<Self>) {
         self.slides.insert(self.current + 1, slide);
         self.open_slide(self.current + 1, window, cx);
@@ -427,7 +468,7 @@ impl SongEditor {
         let mut document = Document::default();
         document.paragraphs[0].style = self.slide().document.paragraphs[0].style.clone();
         let label = self.free_label(true);
-        self.insert_slide(Slide { label, document, ..Slide::default() }, window, cx);
+        self.insert_slide(self.new_slide(label, document), window, cx);
     }
 
     fn remove_slide(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -460,14 +501,15 @@ impl SongEditor {
         document.paragraphs[0].style.align = Align::Left;
         // Below the words of the slide, which are in its middle.
         let blank = self.slide().document.to_plain().trim().is_empty();
-        let middle = SLIDE_HEIGHT * if blank { 0.5 } else { 0.78 };
+        let middle = self.ratio().height() * if blank { 0.5 } else { 0.78 };
         let frame = Frame::new(SLIDE_WIDTH / 2.0 - 210.0, middle - 36.0, 420.0, 72.0);
         let content = Content::Text { document, vertical: Vertical::Top };
         self.add_object(Object::new(frame, content), window, cx);
     }
 
     fn add_shape(&mut self, shape: Shape, window: &mut Window, cx: &mut Context<Self>) {
-        let frame = Frame::new(SLIDE_WIDTH / 2.0 - 120.0, SLIDE_HEIGHT / 2.0 - 80.0, 240.0, 160.0);
+        let middle = self.ratio().height() / 2.0;
+        let frame = Frame::new(SLIDE_WIDTH / 2.0 - 120.0, middle - 80.0, 240.0, 160.0);
         let content = Content::Shape { shape, fill: Some(0xa9c8ff), line: None };
         self.add_object(Object::new(frame, content), window, cx);
     }
@@ -500,12 +542,9 @@ impl SongEditor {
                     match picture {
                         Ok(((width, height), path)) => {
                             // Half the slide: large enough to see, small enough to move.
-                            let room = Frame::new(
-                                SLIDE_WIDTH / 4.0,
-                                SLIDE_HEIGHT / 4.0,
-                                SLIDE_WIDTH / 2.0,
-                                SLIDE_HEIGHT / 2.0,
-                            );
+                            let Frame { width: across, height: down, .. } = this.ratio().page();
+                            let room =
+                                Frame::new(across / 4.0, down / 4.0, across / 2.0, down / 2.0);
                             let frame = Frame::centred(width as f32, height as f32, room);
                             this.add_object(Object::new(frame, Content::Picture { path }), window, cx);
                         }
@@ -606,6 +645,7 @@ impl SongEditor {
             return;
         }
         self.remember(cx);
+        let ratio = self.slide().ratio;
         let mut old: Vec<Option<Slide>> = self.slides.drain(..).map(Some).collect();
         let model = old.first().cloned().flatten().map(|slide| slide.document);
         let model = model.unwrap_or_default();
@@ -616,12 +656,15 @@ impl SongEditor {
                     old.iter_mut().find(|slide| slide.as_ref().is_some_and(|it| it.label == label));
                 match same.and_then(Option::take) {
                     Some(slide) => Slide { document: slide.document.with_words(&words), ..slide },
-                    None => Slide { label, document: model.with_words(&words), ..Slide::default() },
+                    None => {
+                        let document = model.with_words(&words);
+                        Slide { label, document, ratio, ..Slide::default() }
+                    }
                 }
             })
             .collect();
         if self.slides.is_empty() {
-            self.slides.push(Slide { label: "Verse 1".into(), ..Slide::default() });
+            self.slides.push(Slide { label: "Verse 1".into(), ratio, ..Slide::default() });
         }
         self.current = self.current.min(self.slides.len() - 1);
         self.selected = None;
@@ -691,6 +734,7 @@ impl SongEditor {
     fn slide_list(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let tiles = self.slides.iter().enumerate().map(|(index, slide)| {
             let current = index == self.current;
+            let ratio = self.ratio_of(slide);
             div()
                 .id(("section", index))
                 .flex_none()
@@ -698,10 +742,10 @@ impl SongEditor {
                 .child(div().pb_1().text_xs().truncate().child(slide.label.clone()))
                 .child(
                     div()
-                        .h(px(108.0))
+                        .h(sized(108.0))
                         .border_2()
                         .border_color(rgb(if current { palette().accent } else { palette().line }))
-                        .child(slide_view(Some(slide.clone()), self.theme.clone())),
+                        .child(slide_view(Some(slide.clone()), self.theme.clone(), ratio)),
                 )
                 .on_click(cx.listener(move |this, _, window, cx| {
                     if index != this.current {
@@ -775,7 +819,7 @@ impl SongEditor {
             ))
             .child(
                 div()
-                    .w(px(760.0))
+                    .w(sized(760.0))
                     .max_w_full()
                     .flex_1()
                     .min_h_0()
@@ -798,7 +842,7 @@ impl Render for SongEditor {
                 .flex()
                 .flex_1()
                 .min_w_0()
-                .child(div().w(px(232.0)).flex_none().child(card(self.slide_list(cx))))
+                .child(div().w(sized(232.0)).flex_none().child(card(self.slide_list(cx))))
                 .child(
                     div().flex_1().min_w_0().child(card(
                         div()
@@ -827,6 +871,10 @@ impl Render for SongEditor {
             .text_color(rgb(palette().text))
             .child(
                 TitleBar::new()
+                    .h(sized(TITLE_BAR))
+                    .on_close_window(cx.listener(|_, _, _, cx| {
+                        cx.emit(SongEditorEvent::CloseWindow)
+                    }))
                     .child(
                         div()
                             .flex()
@@ -844,7 +892,7 @@ impl Render for SongEditor {
                             .text_color(rgb(palette().muted))
                             .child(format!("{title} – OpenShow")),
                     )
-                    .child(div().w(px(80.0)).min_w_0()),
+                    .child(div().w(sized(80.0)).min_w_0()),
             )
             .child(self.command_bar(window, cx))
             .child(

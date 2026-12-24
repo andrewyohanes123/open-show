@@ -13,11 +13,12 @@ A presentation app for worship services. It takes songs, Bible verses, media and
 </details>
 
 - **Live mode and Studio mode**: show each item as soon as you select it, or check it in a preview first.
-- **A separate output for each screen**: audience, stage or off.
+- **A separate output for each screen**: audience, stage or off, in 16:9 or 4:3, and brighter for a weak projector.
 - **Songs** with search by title, number or words, and an editor with alignment, indents, tab stops and a ruler.
 - **Bible verses** in one or two translations at a time, and import of whole translations in eight formats.
 - **Presentations** with text boxes, pictures and shapes on a canvas you can zoom, and PowerPoint import.
 - **Themes** with moving backgrounds. Make your own from any picture or video.
+- **Schedules in one file**, with their themes, pictures and videos, that open with a double click on any computer.
 - **Keyboard shortcuts** much like EasyWorship's, which you can change.
 - **Light and dark mode**, or the same as the computer.
 
@@ -25,8 +26,8 @@ A presentation app for worship services. It takes songs, Bible verses, media and
 
 Download from the [Releases](https://github.com/andrewyohanes123/open-show/releases) page.
 
-- **Windows 10 and 11 (64-bit):** run `OpenShow-…-setup.exe`, or unpack `…-windows-x86_64.zip` and open `bin\OpenShow.exe`. GStreamer is included. The files are not signed, so SmartScreen may warn you: choose *More info → Run anyway*.
-- **Linux (x86_64, glibc 2.35 or newer):** unpack `…-linux-x86_64.tar.gz` and run `./install.sh`. This installs into `~/.local` and adds OpenShow to the menu. `./install.sh --remove` takes it out again and keeps your library.
+- **Windows 10 and 11 (64-bit):** run `OpenShow-…-setup.exe`, or unpack `…-windows-x86_64.zip` and open `bin\OpenShow.exe`. Only the setup makes `.openshow` files open with a double click. GStreamer is included. The files are not signed, so SmartScreen may warn you: choose *More info → Run anyway*.
+- **Linux (x86_64, glibc 2.35 or newer):** unpack `…-linux-x86_64.tar.gz` and run `./install.sh`. This installs into `~/.local`, adds OpenShow to the menu, and opens `.openshow` files with it. `./install.sh --remove` takes it out again and keeps your library.
 
 On the first start OpenShow creates a library in `%LOCALAPPDATA%\OpenShow\` (Windows) or `~/.local/share/openshow/` (Linux). It holds the King James Version and 270 public-domain hymns in English. Set `OPENSHOW_DATA_DIR` to use another folder.
 
@@ -50,7 +51,7 @@ On Windows, PowerPoint import uses LibreOffice, or Microsoft PowerPoint if Libre
 1. **Library** (bottom): choose a tab, search, and press `+` or drag an item to add it to the schedule.
 2. **Schedule** (left): select an item to show it. Drag to reorder, and press the pencil to edit. This edits the copy in the schedule, not the song in the library.
 3. **Live** (top): the slides of the item on the screens. Click any slide to jump to it.
-4. **Output** turns the screens on. Choose what each screen shows, and its theme, in the **Screens** tab.
+4. **Output** turns the screens on. Choose what each screen shows, and its shape, brightness and theme, in the **Screens** tab.
 
 ### Live mode and Studio mode
 
@@ -68,9 +69,28 @@ In Live mode only selecting an item, or choosing or changing its theme, changes 
 
 **Song credits** on the Live panel shows or hides the line with the song's number, author and copyright. It starts hidden. Some song licences, such as CCLI's, require that line on the screen. Bible references always stay.
 
+The controls are a little smaller on screens of up to 1080p, and wherever the system enlarges everything by a fraction such as 125%.
+
 OpenShow remembers the mode, song credits, window and panel sizes, library tab, chosen Bibles and last folder. It never turns the output on by itself when it starts.
 
 If a projector is unplugged during a service, its output returns when it is connected again. With a single screen, `Ctrl+Space` switches between the output and the controls.
+
+### 4:3 projectors and brightness
+
+OpenShow fills each screen in its own shape, 16:9 or 4:3. On 4:3 the words use the extra height: they grow by up to half until they fill the slide. Your own previews and the editor take the shape of the audience's screen, so you see the same line breaks. To choose the shape yourself, for instance to prepare at home for the projector at church, use *Shape* in the **Screens** tab.
+
+Slides of a presentation that only have text grow in the same way. Slides with pictures, shapes or text boxes keep the arrangement you gave them: one made for 16:9 lies in the middle of a 4:3 screen, as large as its contents allow. The *16:9* and *4:3* buttons in the slide editor change the whole presentation.
+
+*Brightness* in the same tab goes from 50 to 300%. Above 100% it lifts the dark parts of pictures, videos and backgrounds most, which is what a weak projector loses first, and white stays white. Start with 150% and go up until the congregation can read it. It applies to that screen only; your own previews stay as they are.
+
+### Schedule files
+
+A saved schedule is one `.openshow` file with everything in it: the songs and slides, their themes, and every picture, video and sound they use. Copy that file to another computer and open it there. Its themes are added to the **Themes** tab if that computer does not have them yet, and its files are kept in the library folder under `received`.
+
+- Double-click the file to open it. If OpenShow is already running, it opens there. Either way it asks before unsaved changes are lost.
+- The four backgrounds that come with OpenShow are not copied into the file, because every OpenShow has them.
+- Fonts are not in the file. Choose *Liberation Sans* for the same look everywhere, see below.
+- Schedules saved by version 0.3.1 or older still open. Save them once more to put their files inside. Older versions cannot open the new files.
 
 ### Themes and backgrounds
 

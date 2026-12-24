@@ -5,7 +5,11 @@ use super::{
     commands::{self, Command},
     palette::palette,
 };
+pub use super::scale::sized;
 use gpui_kit::{component::tooltip::Tooltip, prelude::*, *};
+
+/// Height of the title bar.
+pub const TITLE_BAR: f32 = 34.0;
 
 /// Corners of controls; panels and dialogs use twice this.
 pub const CORNER: Pixels = px(4.0);
@@ -32,7 +36,7 @@ pub fn button(
         .gap_2()
         .h_8()
         .min_w_8()
-        .px(if label.is_empty() { px(8.0) } else { px(10.0) })
+        .px(sized(if label.is_empty() { 8.0 } else { 10.0 }))
         .rounded(CORNER)
         .text_sm()
         .whitespace_nowrap()
@@ -135,7 +139,7 @@ pub fn dialog(title: impl Into<SharedString>, width: f32, content: impl IntoElem
         .p_6()
         .child(
             div()
-                .w(px(width))
+                .w(sized(width))
                 .max_w_full()
                 .max_h_full()
                 .flex()

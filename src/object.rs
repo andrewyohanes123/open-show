@@ -180,7 +180,7 @@ impl Object {
             _ => Vertical::default(),
         };
         let Frame { width, height, .. } = self.frame;
-        TextArea { width, height, vertical, keep_lines: false }
+        TextArea { width, height, vertical, keep_lines: false, most: 1.0 }
     }
 
     /// Paints into a slide whose top left corner is at `origin`.
@@ -209,7 +209,9 @@ impl Object {
                 }
             }
             Content::Shape { shape, fill, line } => {
-                let ink = |color: u32| Hsla::from(rgb(color)).opacity(self.opacity);
+                let ink = |color: u32| {
+                    Hsla::from(rgb(placement.brightness.of(color))).opacity(self.opacity)
+                };
                 paint_shape(*shape, bounds, zoom, fill.map(ink), line.map(ink), window);
             }
         }

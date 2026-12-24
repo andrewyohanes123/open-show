@@ -1,5 +1,6 @@
 //! A searchable list of the installed fonts.
 
+use super::scale::sized;
 use gpui_kit::{
     component::select::{SearchableVec, Select, SelectEvent, SelectState},
     prelude::*,
@@ -26,5 +27,5 @@ pub fn fonts<T: 'static>(
 }
 
 pub fn font_picker(state: &Entity<Fonts>) -> impl IntoElement {
-    div().w(px(180.0)).flex_none().child(Select::new(state).placeholder("Font"))
+    div().w(sized(180.0)).flex_none().child(Select::new(state).placeholder("Font"))
 }

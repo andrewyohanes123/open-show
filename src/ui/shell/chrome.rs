@@ -6,9 +6,9 @@ use crate::app::Preferences;
 use gpui_kit::component::{GlobalState, TitleBar};
 
 /// Below this width the command bar shows only icons.
-const NARROW: Pixels = px(1000.0);
+const NARROW: f32 = 1000.0;
 /// From this width on it also shows the keys.
-const WIDE: Pixels = px(1360.0);
+const WIDE: f32 = 1360.0;
 
 /// Digits typed to go to a verse, a chorus or a slide.
 #[derive(Default)]
@@ -134,13 +134,10 @@ impl Shell {
             JumpVerse => self.start_jump('v'),
             JumpChorus => self.start_jump('c'),
             JumpBridge => self.start_jump('b'),
-            NewSchedule => self.new_schedule(window, cx),
-            OpenSchedule => self.open_schedule(window, cx),
-            SaveSchedule => match self.schedule_path.clone() {
-                Some(path) => self.write_schedule(path, cx),
-                None => self.save_schedule(cx),
-            },
-            SaveScheduleAs => self.save_schedule(cx),
+            NewSchedule => self.proceed(Next::New, cx),
+            OpenSchedule => self.choose_schedule(window, cx),
+            SaveSchedule => self.save_schedule(None, cx),
+            SaveScheduleAs => self.save_schedule_as(None, cx),
             EditItem => {
                 if let Some(index) = self.state.read(cx).selected() {
                     self.edit_entry(index, window, cx);
@@ -178,10 +175,7 @@ impl Shell {
             LightMode => self.set_appearance(Appearance::Light, window, cx),
             DarkMode => self.set_appearance(Appearance::Dark, window, cx),
             Shortcuts => self.open_shortcuts(window, cx),
-            Quit => {
-                self.remember_layout(window, cx);
-                window.remove_window();
-            }
+            Quit => self.close(window, cx),
             // The editor's own; see `SongEditor` and `RichEditor`.
             SaveEdit | ZoomIn | ZoomOut | ZoomFit | ZoomFull | AddTextBox | AddPicture | AddShape | Duplicate | BringForward
             | SendBackward | SplitSlide | Indent | Outdent
@@ -304,7 +298,13 @@ impl Shell {
 
     pub(super) fn close_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.overlay = None;
-        window.focus(&self.focus, cx);
+        match &self.song_editor {
+            Some((editor, _)) => editor.update(cx, |editor, cx| editor.take_focus(window, cx)),
+            None => window.focus(&self.focus, cx),
+        }
+        if let Some(path) = self.to_open.take() {
+            self.open_file(path, window, cx);
+        }
         cx.notify();
     }
 
@@ -326,13 +326,15 @@ impl Shell {
         leave
     }
 
-    pub(super) fn title_bar(&self, cx: &App) -> impl IntoElement {
+    pub(super) fn title_bar(&self, cx: &Context<Self>) -> impl IntoElement {
         let name = match &self.schedule_path {
             Some(path) => path.file_stem().unwrap_or_default().to_string_lossy().into_owned(),
             None => "Untitled schedule".to_owned(),
         };
         let changed = if self.state.read(cx).schedule == self.saved { "" } else { " •" };
         TitleBar::new()
+            .h(sized(TITLE_BAR))
+            .on_close_window(cx.listener(|this, _, window, cx| this.close(window, cx)))
             .child(
                 div()
                     .flex()
@@ -340,7 +342,7 @@ impl Shell {
                     .gap_2()
                     .h_full()
                     .child(icon("church").text_color(rgb(palette().accent)))
-                    .child(div().h_full().w(px(400.0)).child(self.menu_bar.clone())),
+                    .child(div().h_full().w(sized(400.0)).child(self.menu_bar.clone())),
             )
             .child(
                 div()
@@ -351,7 +353,7 @@ impl Shell {
                     .child(format!("{name}{changed} – OpenShow")),
             )
             // Keeps the name in the middle, opposite the menus.
-            .child(div().w(px(200.0)).min_w_0())
+            .child(div().w(sized(200.0)).min_w_0())
     }
 
     pub(super) fn command_bar(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -361,8 +363,8 @@ impl Shell {
         let alerts = alerts.iter().any(|alert| alert.is_some());
         let width = window.viewport_size().width;
         let tool = |glyph: &'static str, label: &'static str, command: Command, on: bool| {
-            let key = commands::hint(command, cx).filter(|_| width >= WIDE);
-            let words = if width < NARROW { "" } else { label };
+            let key = commands::hint(command, cx).filter(|_| width >= sized(WIDE));
+            let words = if width < sized(NARROW) { "" } else { label };
             let ink = if on { palette().on_accent } else { palette().muted };
             button(command.id(), Some(glyph), words, on)
                 .tooltip(command_tip(command, cx))
@@ -412,7 +414,7 @@ impl Shell {
                     .flex_none()
                     .items_center()
                     .gap_1()
-                    .max_w(px(260.0))
+                    .max_w(sized(260.0))
                     .pl_2()
                     .rounded(CORNER)
                     .bg(rgb(palette().live))
@@ -444,7 +446,7 @@ impl Shell {
             .text_color(rgb(palette().muted))
             .child(div().flex_1().min_w_0().truncate().children(status))
             .children(playback_error.map(|error| {
-                div().max_w(px(400.0)).truncate().text_color(rgb(palette().live)).child(error)
+                div().max_w(sized(400.0)).truncate().text_color(rgb(palette().live)).child(error)
             }))
             .children(alerts)
             .child(output)
@@ -474,7 +476,8 @@ impl Shell {
         Some(match self.overlay.as_ref()? {
             Overlay::Shortcuts { dialog, .. } => dialog.clone().into_any_element(),
             Overlay::Alerts => self.alerts_dialog(cx).into_any_element(),
-            Overlay::NewSchedule => self.new_schedule_dialog(cx).into_any_element(),
+            Overlay::Unsaved(next) => self.unsaved_dialog(next, cx).into_any_element(),
+            Overlay::LeaveEditor(path) => self.leave_editor_dialog(path, cx).into_any_element(),
             Overlay::Bible(form) => self.bible_dialog(form, cx).into_any_element(),
             Overlay::RemoveBible(bible) => self.remove_bible_dialog(bible, cx).into_any_element(),
         })

@@ -23,7 +23,8 @@ impl Shell {
 
     fn stage(&self, live: bool, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         // A low window keeps its height for the slide itself.
-        let tile = if window.viewport_size().height < px(760.0) { 92.0 } else { 148.0 };
+        let tile = if window.viewport_size().height < sized(760.0) { 92.0 } else { 148.0 };
+        let height = tile * 9.0 / 16.0;
         let state = self.state.read(cx);
         let studio = state.prefs.studio;
         let cue: Option<&Cue> = if live { state.live.as_ref() } else { state.preview.as_ref() };
@@ -37,15 +38,15 @@ impl Shell {
                 let shown = state.shown(&cue.item, slide);
                 div()
                     .id((title, index))
-                    .w(px(tile))
+                    .w(sized(state.ratio.width_at(height)))
                     .flex_none()
                     .cursor_pointer()
                     .child(
                         div()
-                            .h(px(tile * 9.0 / 16.0))
+                            .h(sized(height))
                             .border_2()
                             .border_color(rgb(if current { color } else { palette().line }))
-                            .child(slide_view(Some(shown), cue.item.theme.clone())),
+                            .child(slide_view(Some(shown), cue.item.theme.clone(), state.ratio)),
                     )
                     .child(div().pt_1().text_xs().truncate().text_color(rgb(palette().muted))
                         .child(slide.label.clone()))
@@ -122,15 +123,15 @@ impl Shell {
                 };
                 match state.screen {
                     Screen::Black if live => div().size_full().bg(black()).into_any_element(),
-                    Screen::Logo if live => output::logo(&state.logo, px(40.0)),
-                    _ => slide_view(slide.filter(|_| !hidden), cue.item.theme.clone())
+                    Screen::Logo if live => output::logo(&state.logo, px(40.0), Brightness::default()),
+                    _ => slide_view(slide.filter(|_| !hidden), cue.item.theme.clone(), state.ratio)
                         .into_any_element(),
                 }
             })))
             .child(
                 div()
                     .id(if live { "live-tiles" } else { "preview-tiles" })
-                    .h(px(tile * 9.0 / 16.0 + 43.0))
+                    .h(sized(height + 43.0))
                     .flex_none()
                     .flex()
                     .gap_2()
@@ -202,7 +203,7 @@ impl Shell {
         };
         Some(
             div()
-                .w(PREPARED)
+                .w(sized(PREPARED))
                 .flex_none()
                 .h_full()
                 .overflow_hidden()
@@ -220,7 +221,12 @@ impl Shell {
                         .child(div().flex_1().min_w_0().truncate().child(cue.item.title.clone()))
                         .child(div().flex_none().text_color(rgb(palette().muted)).child(count)),
                 )
-                .child(div().h(px(110.0)).flex_none().child(slide_view(slide, cue.item.theme.clone())))
+                .child(
+                    div()
+                        .h(sized(110.0))
+                        .flex_none()
+                        .child(slide_view(slide, cue.item.theme.clone(), state.ratio)),
+                )
                 .child(
                     div()
                         .flex()
@@ -244,7 +250,7 @@ impl Shell {
 }
 
 /// Width of the small preview beside the library.
-pub(super) const PREPARED: Pixels = px(220.0);
+pub(super) const PREPARED: f32 = 220.0;
 
 fn strip(text: &'static str) -> Div {
     div()

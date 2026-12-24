@@ -5,6 +5,7 @@ use super::{
     model::{Align, Document, Paragraph, ParagraphStyle, Position, SpanStyle, Vertical},
     paint::{Placement, TextArea, TextDefaults, WindowMeasure, layout_text, paint_layout},
 };
+use crate::media::tone::Brightness;
 use gpui_kit::{prelude::*, *};
 use std::ops::Range;
 
@@ -178,7 +179,7 @@ impl RichEditor {
 
     /// Height of the text at the size chosen for it.
     pub fn natural_height(&self, window: &Window) -> f32 {
-        let area = TextArea { height: f32::INFINITY, ..self.area };
+        let area = TextArea { height: f32::INFINITY, most: 1.0, ..self.area };
         layout_text(&self.document, area, &self.defaults, window).0.height
     }
 
@@ -736,7 +737,8 @@ impl Element for EditorElement {
                 window.paint_quad(fill(rect(from, to, y, height), color));
             }
         }
-        let placement = Placement { origin: bounds.origin, zoom, shrink, shadow };
+        let brightness = Brightness::default();
+        let placement = Placement { origin: bounds.origin, zoom, shrink, shadow, brightness };
         paint_layout(&document, layout, &defaults, placement, window, cx);
         if let Some(marked) = marked {
             for (from, to, y, height) in highlight(&marked, window) {

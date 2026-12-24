@@ -4,11 +4,12 @@ use super::{
     layout::{Fragment, Layout, Measure, fit_scale, layout},
     model::{Document, SpanStyle, Vertical},
 };
+use crate::media::tone::Brightness;
 use gpui_kit::*;
 
-/// Slides are laid out in these units and scaled to whatever shows them.
+/// Slides are laid out in these units and scaled to whatever shows them. All
+/// are equally wide; see [`Ratio`](crate::slide::Ratio) for how high they are.
 pub const SLIDE_WIDTH: f32 = 960.0;
-pub const SLIDE_HEIGHT: f32 = 540.0;
 const LINE_SPACING: f32 = 1.28;
 
 /// What spans inherit when they do not set a property themselves.
@@ -36,8 +37,8 @@ impl TextDefaults {
         font
     }
 
-    fn color_of(&self, style: &SpanStyle) -> Hsla {
-        rgb(style.color.unwrap_or(self.color)).into()
+    fn color_of(&self, style: &SpanStyle) -> u32 {
+        style.color.unwrap_or(self.color)
     }
 }
 
@@ -104,6 +105,8 @@ pub struct TextArea {
     pub vertical: Vertical,
     /// Song lines rather shrink a little than wrap.
     pub keep_lines: bool,
+    /// How much larger than chosen the text may get to fill the area.
+    pub most: f32,
 }
 
 impl TextArea {
@@ -119,15 +122,15 @@ impl TextArea {
 }
 
 /// Lays the document out at the largest size that fits the area. Returns the
-/// layout and how much smaller than chosen it is.
+/// layout and its size compared to the chosen one.
 pub fn layout_text(
     document: &Document,
     area: TextArea,
     defaults: &TextDefaults,
     window: &Window,
 ) -> (Layout, f32) {
-    let TextArea { width, height, keep_lines, .. } = area;
-    let shrink = fit_scale(document, width, height, keep_lines, |shrink, document, width| {
+    let TextArea { width, height, keep_lines, most, .. } = area;
+    let shrink = fit_scale(document, (width, height), most, keep_lines, |shrink, document, width| {
         layout_in_window(document, width, defaults, shrink, window)
     });
     (layout_in_window(document, width, defaults, shrink, window), shrink)
@@ -141,6 +144,7 @@ pub struct Placement {
     pub zoom: f32,
     pub shrink: f32,
     pub shadow: bool,
+    pub brightness: Brightness,
 }
 
 pub fn paint_layout(
@@ -151,7 +155,7 @@ pub fn paint_layout(
     window: &mut Window,
     cx: &mut App,
 ) {
-    let Placement { origin, zoom, shrink, shadow } = placement;
+    let Placement { origin, zoom, shrink, shadow, brightness } = placement;
     for line in &layout.lines {
         let text = &document.paragraphs[line.paragraph].text;
         // Spaces at the end of a line hang outside it and stay invisible.
@@ -171,7 +175,7 @@ pub fn paint_layout(
                     // Mixed sizes on one line share its bottom edge.
                     px((line.y + line.height) * zoom - height),
                 );
-            let color = defaults.color_of(&fragment.style);
+            let color = rgb(brightness.of_words(defaults.color_of(&fragment.style))).into();
             if blank {
                 // Justified gaps are wider than the spaces inside them.
                 let thickness = px((size / 16.0).max(1.0));

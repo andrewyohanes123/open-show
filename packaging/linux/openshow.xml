@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mime-info xmlns="http://www.freedesktop.org/standards/shared-mime-info">
+  <mime-type type="application/x-openshow">
+    <comment>OpenShow schedule</comment>
+    <comment xml:lang="id">Jadwal OpenShow</comment>
+    <sub-class-of type="application/zip"/>
+    <glob pattern="*.openshow"/>
+    <icon name="openshow"/>
+  </mime-type>
+</mime-info>

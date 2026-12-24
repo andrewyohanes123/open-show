@@ -248,7 +248,7 @@ impl Render for ShortcutsDialog {
             .child(
                 div()
                     .id("shortcut-list")
-                    .h(px(460.0))
+                    .h(sized(460.0))
                     .min_h_0()
                     .flex_shrink_1()
                     .px_2()

@@ -6,13 +6,27 @@ use gpui_kit::{component::TitleBar, prelude::*, *};
 use openshow::{
     app::AppState,
     db::{Database, data_dir},
+    instance,
     text::editor,
-    ui::{commands, palette, shell::Shell},
+    ui::{commands, palette, scale, screens, shell::Shell},
 };
+use std::path::PathBuf;
 
 static PRESET: &[u8] = include_bytes!("../assets/preset.db");
 
+/// The schedule to open, as the desktop passes it on after a double click.
+fn chosen_file() -> Option<PathBuf> {
+    let file = std::env::args_os().nth(1).filter(|file| !file.is_empty())?;
+    std::path::absolute(file).ok()
+}
+
 fn main() -> Result<()> {
+    let file = chosen_file();
+    if let (Some(file), Ok(folder)) = (&file, data_dir())
+        && instance::hand_over(&folder, file)
+    {
+        return Ok(());
+    }
     let db = Database::open_user_library(PRESET)?;
     gpui_kit::application().with_assets(gpui_kit::assets::AllAssets).run(move |cx| {
         gpui_kit::init(cx);
@@ -20,7 +34,6 @@ fn main() -> Result<()> {
         palette::init(cx);
         // Damaged settings fall back to the defaults here, too.
         let appearance = db.setting("appearance").ok().flatten().unwrap_or_default();
-        palette::apply(appearance, cx.window_appearance(), cx);
         commands::init(db.setting("shortcuts").ok().flatten().unwrap_or_default(), cx);
         let mut state = AppState::new(db);
         if let Err(error) = state.load_settings() {
@@ -32,22 +45,18 @@ fn main() -> Result<()> {
         if let Err(error) = backgrounds.and_then(|dir| state.add_backgrounds(&dir)) {
             eprintln!("the moving backgrounds are not available: {error:#}");
         }
+        state.places.received = data_dir().ok().map(|dir| dir.join("received"));
+        // Without this a second window opens instead.
+        let files = data_dir().and_then(|dir| instance::listen(&dir)).unwrap_or_else(|error| {
+            eprintln!("files open in a window of their own: {error:#}");
+            None
+        });
         let chosen = state.prefs.window;
         let state = cx.new(|_| state);
-        // Leaves room for the title bar and the taskbar on small screens.
-        // Wayland does not say which display is the primary one.
-        let screen = cx.primary_display().or_else(|| cx.displays().into_iter().next());
-        let screen = screen.map(|display| display.bounds().size);
-        let screen = screen.unwrap_or(size(px(1600.0), px(1000.0)));
-        let fitting = size(px(1440.0).min(screen.width * 0.9), px(900.0).min(screen.height * 0.85));
-        // The screens may be smaller than the last time. The window opens on
-        // any of them, so the largest one sets the limit.
-        let largest = cx.displays().iter().fold(screen, |largest, display| {
-            largest.max(&display.bounds().size)
-        });
-        let size = chosen.map_or(fitting, |last| {
-            size(px(last.width.max(640.0)), px(last.height.max(480.0))).min(&largest)
-        });
+        let screens = screens::screens(cx);
+        scale::guess(&screens);
+        palette::apply(appearance, cx.window_appearance(), cx);
+        let size = scale::window_size(chosen, &screens);
         let bounds = Bounds::centered(None, size, cx);
         let bounds = match chosen {
             Some(last) if last.maximized => WindowBounds::Maximized(bounds),
@@ -65,11 +74,27 @@ fn main() -> Result<()> {
             let shell = cx.new(|cx| Shell::new(state, window, cx));
             let closing = shell.clone();
             window.on_window_should_close(cx, move |window, cx| {
-                closing.update(cx, |shell, cx| shell.remember_layout(window, cx));
-                // The output window must not outlive the operator's.
-                cx.quit();
-                true
+                closing.update(cx, |shell, cx| shell.close(window, cx));
+                false
             });
+            if let Some(file) = file {
+                shell.update(cx, |shell, cx| shell.open_file(file, window, cx));
+            }
+            if let Some(files) = files {
+                let shell = shell.downgrade();
+                window
+                    .spawn(cx, async move |cx| {
+                        while let Ok(file) = files.recv().await {
+                            let opened = shell.update_in(cx, |shell, window, cx| {
+                                shell.open_file(file, window, cx)
+                            });
+                            if opened.is_err() {
+                                break;
+                            }
+                        }
+                    })
+                    .detach();
+            }
             shell
         })
         .detach_and_log_err(cx);

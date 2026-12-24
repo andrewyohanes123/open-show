@@ -3,6 +3,7 @@
 mod files;
 mod place;
 mod preferences;
+pub mod schedule_file;
 
 pub use preferences::{Preferences, WindowSize};
 
@@ -13,14 +14,19 @@ use crate::{
         bibles::{Bible, Reference, Verse, book_name},
         songs::{Section, Song},
     },
-    media::{Media, player::Player},
+    media::{
+        Media,
+        player::Player,
+        tone::{self, Brightness, Tone},
+    },
     object::Content,
-    slide::{Slide, Theme, playing},
+    slide::{Ratio, Slide, Theme, playing, playing_tone},
     text::model::{Align, Document},
 };
 use anyhow::{Context as _, Result};
 use gpui_kit::{App, AppContext as _, Context, Entity, Task};
 use place::Place;
+use schedule_file::Places;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
@@ -309,11 +315,22 @@ pub enum Role {
 
 /// What one display is used for.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ScreenSetup {
-    pub role: Role,
+    /// Unless it was chosen, it depends on the other displays.
+    pub role: Option<Role>,
     /// Name of a theme that replaces the item's own on this screen.
-    #[serde(default)]
     pub theme: Option<String>,
+    /// Unless it was chosen, the one that suits the display.
+    pub ratio: Option<Ratio>,
+    pub brightness: Brightness,
+}
+
+impl ScreenSetup {
+    /// What a display that shows something at all is used for.
+    pub fn role(&self) -> Role {
+        self.role.unwrap_or_default()
+    }
 }
 
 /// A countdown that is running on the live screen.
@@ -331,12 +348,6 @@ struct Airing {
     counted: bool,
     /// Looks again once the song has been there for long enough.
     timer: Option<Task<()>>,
-}
-
-#[derive(Default, Serialize, Deserialize)]
-struct ScheduleFile {
-    version: u32,
-    items: Vec<Item>,
 }
 
 pub struct AppState {
@@ -366,9 +377,10 @@ pub struct AppState {
     pub players: Vec<Entity<Player>>,
     /// Setup per display, by the display's stable identifier.
     pub screens: BTreeMap<String, ScreenSetup>,
+    /// Proportions of the screen the audience sees, for the operator's views.
+    pub ratio: Ratio,
     pub logo: Option<PathBuf>,
-    /// The folder with the moving backgrounds that come with OpenShow.
-    backgrounds: Option<PathBuf>,
+    pub places: Places,
     clock: Option<Clock>,
     airing: Airing,
 }
@@ -378,25 +390,37 @@ impl AppState {
     /// song over the same moving background must not restart it.
     pub fn sync_live(&mut self, cx: &mut Context<Self>) {
         self.watch_song(cx);
-        let mut wanted: Vec<(Media, bool)> = Vec::new();
+        let audience = self.screens.values().filter(|setup| setup.role() == Role::Audience);
+        let mut wanted: Vec<(Media, bool, Vec<Tone>)> = Vec::new();
         if let (Screen::Show | Screen::Clear, Some(cue)) = (self.screen, &self.live) {
-            let overrides = self.screens.values().filter(|setup| setup.role == Role::Audience);
-            let themes = overrides
-                .map(|setup| self.theme_on(setup, &cue.item))
-                .chain([cue.item.theme.clone()]);
-            for theme in themes {
-                wanted.extend(playing(cue.current(), &theme).filter(|next| !wanted.contains(next)));
+            let looks = audience
+                .clone()
+                .map(|setup| (self.theme_on(setup, &cue.item), setup.brightness))
+                // For the operator, and screens nothing was chosen for.
+                .chain([(cue.item.theme.clone(), Brightness::default())]);
+            for (theme, brightness) in looks {
+                let tone = playing_tone(cue.current(), &theme, brightness);
+                let Some((media, looping)) = playing(cue.current(), &theme) else { continue };
+                match wanted.iter_mut().find(|it| it.0 == media && it.1 == looping) {
+                    Some((_, _, tones)) if tones.contains(&tone) => {}
+                    Some((_, _, tones)) => tones.push(tone),
+                    None => wanted.push((media, looping, vec![tone])),
+                }
             }
         }
+        let levels: Vec<Brightness> = audience.map(|setup| setup.brightness).collect();
+        tone::forget_except(&levels, cx);
         self.players.retain(|player| {
             let player = player.read(cx);
-            wanted.iter().any(|(media, looping)| {
+            wanted.iter().any(|(media, looping, _)| {
                 *media == player.media && *looping == player.looping
             })
         });
-        for (media, looping) in wanted {
-            if self.player(&media, looping, cx).is_none() {
-                let player = cx.new(|cx| Player::new(media, looping, cx));
+        for (media, looping, tones) in wanted {
+            if let Some(player) = self.player(&media, looping, cx).cloned() {
+                player.update(cx, |player, cx| player.set_tones(tones, cx));
+            } else {
+                let player = cx.new(|cx| Player::new(media, looping, tones, cx));
                 // Shows a later playback error and the pause state.
                 let mut shown = (false, false);
                 cx.observe(&player, move |_, player, cx| {
@@ -531,7 +555,11 @@ impl AppState {
             self.themes = themes;
         }
         self.theme = self.db.setting("theme")?.unwrap_or(0).min(self.themes.len() - 1);
-        self.screens = self.db.setting("screens")?.unwrap_or_default();
+        let screens = self.db.setting("displays")?;
+        self.screens = match screens {
+            Some(screens) => screens,
+            None => self.db.setting("screens")?.unwrap_or_default(),
+        };
         self.logo = self.db.setting::<Option<PathBuf>>("logo")?.flatten();
         // Forgetting the size of a panel is no reason to report a problem.
         self.prefs = self.db.setting("preferences").ok().flatten().unwrap_or_default();
@@ -551,7 +579,7 @@ impl AppState {
     /// Adds a theme for each background that comes with this version, once:
     /// a theme the operator deleted stays away.
     pub fn add_backgrounds(&mut self, dir: &Path) -> Result<()> {
-        self.backgrounds = Some(dir.to_owned());
+        self.places.backgrounds = Some(dir.to_owned());
         let mut known: Vec<String> = self.db.setting("backgrounds")?.unwrap_or_default();
         let count = known.len();
         for clip in &CLIPS {
@@ -577,7 +605,9 @@ impl AppState {
     pub fn save_settings(&self) -> Result<()> {
         self.db.set_setting("themes", &self.themes)?;
         self.db.set_setting("theme", &self.theme)?;
-        self.db.set_setting("screens", &self.screens)?;
+        // Version 0.3.1 and older read "screens", and would lose all of their
+        // settings over a screen without a role. That one stays as they left it.
+        self.db.set_setting("displays", &self.screens)?;
         self.db.set_setting("logo", &self.logo)
     }
 
@@ -656,8 +686,9 @@ impl AppState {
             stage_message: None,
             players: Vec::new(),
             screens: BTreeMap::new(),
+            ratio: Ratio::default(),
             logo: None,
-            backgrounds: None,
+            places: Places::default(),
             clock: None,
             airing: Airing::default(),
         }
@@ -859,26 +890,28 @@ impl AppState {
         self.screen = if self.screen == screen { Screen::Show } else { screen };
     }
 
-    pub fn save_schedule(&self, path: &Path) -> Result<()> {
-        let file = ScheduleFile { version: 1, items: self.schedule.clone() };
-        std::fs::write(path, serde_json::to_vec_pretty(&file)?)
-            .with_context(|| format!("cannot save {}", path.display()))
-    }
-
-    pub fn open_schedule(&mut self, path: &Path) -> Result<()> {
-        let bytes =
-            std::fs::read(path).with_context(|| format!("cannot open {}", path.display()))?;
-        let mut file: ScheduleFile =
-            serde_json::from_slice(&bytes).context("this is not an OpenShow schedule")?;
-        anyhow::ensure!(file.version == 1, "schedule version {} is not supported", file.version);
-        let folders: Vec<&Path> =
-            path.parent().into_iter().chain(self.backgrounds.as_deref()).collect();
-        for item in &mut file.items {
-            files::find_in_item(item, &folders);
+    /// Goes on with a schedule from a file. Themes it brings from another
+    /// computer are added to those of this one; returns their names.
+    pub fn take_schedule(&mut self, items: Vec<Item>) -> Result<Vec<String>> {
+        let mut added = Vec::new();
+        for theme in items.iter().map(|item| &item.theme) {
+            let same_look = |own: &Theme| Theme { name: theme.name.clone(), ..own.clone() } == *theme;
+            // Those without a name belong to pictures. One of the same name may
+            // have been changed since; the items keep the look they had.
+            if theme.name.is_empty()
+                || self.themes.iter().any(|own| own.name == theme.name || same_look(own))
+            {
+                continue;
+            }
+            self.themes.push(theme.clone());
+            added.push(theme.name.clone());
         }
         self.preview = None;
-        self.replace_schedule(file.items);
-        Ok(())
+        self.replace_schedule(items);
+        if !added.is_empty() {
+            self.db.set_setting("themes", &self.themes)?;
+        }
+        Ok(added)
     }
 
     /// Starts at the top of another schedule. What is live stays until
@@ -1271,7 +1304,7 @@ mod tests {
     #[test]
     fn screens_follow_a_theme_by_its_name() {
         let mut state = state();
-        let setup = ScreenSetup { role: Role::Audience, theme: Some("Dusk".into()) };
+        let setup = ScreenSetup { theme: Some("Dusk".into()), ..ScreenSetup::default() };
         state.screens.insert("projector".into(), setup);
         let edited = Theme { name: "Ember".into(), ..state.themes[0].clone() };
         state.change_theme(0, edited);
@@ -1324,11 +1357,9 @@ mod tests {
             let picture =
                 |name| Object::new(Frame::default(), Content::Picture { path: away(name) });
             item.slides[0].objects = vec![picture("logo.png"), picture("gone.png")];
-            state.schedule = vec![item];
             let path = service.join("a.openshow");
-            state.save_schedule(&path).unwrap();
-            state.open_schedule(&path).unwrap();
-            let item = &state.schedule[0];
+            schedule_file::save(&path, vec![item], &state.places).unwrap();
+            let item = &schedule_file::open(&path, &state.places).unwrap().items[0];
             assert_eq!(item.theme, clip);
             let expected = [service.join("logo.png"), away("gone.png")];
             for (object, path) in item.slides[0].objects.iter().zip(expected) {
@@ -1346,7 +1377,7 @@ mod tests {
     #[test]
     fn a_screen_theme_replaces_text_looks_only() {
         let state = state();
-        let setup = ScreenSetup { role: Role::Audience, theme: Some("Paper".into()) };
+        let setup = ScreenSetup { theme: Some("Paper".into()), ..ScreenSetup::default() };
         let text = Item::from_song(&song(), &Theme::default());
         assert_eq!(state.theme_on(&setup, &text).name, "Paper");
         let picture = Media::new("/tmp/a.png".into(), MediaKind::Image);
@@ -1369,17 +1400,62 @@ mod tests {
     }
 
     #[test]
-    fn schedules_round_trip() {
+    fn a_schedule_brings_its_themes() {
         let mut state = state();
-        state.add(Item::from_song(&song(), &Theme::default()));
-        state.add(Item::from_song(&song(), &Theme::presets()[3]));
-        let path = std::env::temp_dir().join(format!("openshow-{}.json", std::process::id()));
-        state.save_schedule(&path).unwrap();
-        let saved = state.schedule.clone();
-        state.remove(0);
-        state.open_schedule(&path).unwrap();
-        std::fs::remove_file(&path).unwrap();
-        assert_eq!(state.schedule, saved);
+        let count = state.themes.len();
+        let named = |name: &str| Theme { name: name.into(), size: 71.0, ..Theme::default() };
+        let item = |theme: &Theme| Item::from_song(&song(), theme);
+        let picture = Media::new("/tmp/a.png".into(), MediaKind::Image);
+        let picture = Item::from_media("Photo".into(), Kind::Media, vec![picture]);
+        // "Dusk" is a theme of this computer already, though it looks different.
+        let mut items = vec![item(&named("Harvest")), item(&named("Dusk")), picture];
+        items.push(items[0].clone());
+        assert_eq!(state.take_schedule(items.clone()).unwrap(), ["Harvest"]);
+        assert_eq!((state.schedule.len(), state.themes.len()), (4, count + 1));
+        assert_eq!(state.schedule[1].theme.size, 71.0);
+        assert_ne!(state.themes[0].size, 71.0);
+        assert!(state.take_schedule(items).unwrap().is_empty());
+        let mut next = AppState::new(state.db);
+        next.load_settings().unwrap();
+        assert_eq!(next.themes[count], named("Harvest"));
+        // A theme that was only given another name is not needed twice.
+        next.change_theme(count, named("Thanksgiving"));
+        assert!(next.take_schedule(vec![item(&named("Harvest"))]).unwrap().is_empty());
+    }
+
+    #[test]
+    fn screens_of_older_versions_keep_their_setup() {
+        let old = r#"{"one": {"role": "stage", "theme": "Paper"}, "two": {"role": "off"}}"#;
+        let screens: BTreeMap<String, ScreenSetup> = serde_json::from_str(old).unwrap();
+        assert_eq!((screens["one"].role(), screens["two"].role()), (Role::Stage, Role::Off));
+        assert_eq!(screens["one"].theme.as_deref(), Some("Paper"));
+        assert_eq!(screens["one"].brightness, Brightness::default());
+        let new = ScreenSetup {
+            ratio: Some(Ratio::Standard),
+            brightness: Brightness::default().step(true),
+            ..ScreenSetup::default()
+        };
+        let text = serde_json::to_string(&new).unwrap();
+        assert!(text.contains(r#""ratio":"4:3","brightness":125"#), "{text}");
+        assert_eq!(serde_json::from_str::<ScreenSetup>(&text).unwrap(), new);
+    }
+
+    #[test]
+    fn an_older_version_can_still_read_its_screens() {
+        let db = Database::in_memory().unwrap();
+        let old = serde_json::json!({"one": {"role": "stage", "theme": "Paper"}});
+        db.set_setting("screens", &old).unwrap();
+        let mut state = AppState::new(db);
+        state.load_settings().unwrap();
+        assert_eq!(state.screens["one"].role(), Role::Stage);
+
+        let setup = ScreenSetup { ratio: Some(Ratio::Standard), ..ScreenSetup::default() };
+        state.screens.insert("two".into(), setup.clone());
+        state.save_settings().unwrap();
+        assert_eq!(state.db.setting::<serde_json::Value>("screens").unwrap(), Some(old));
+        state.screens.clear();
+        state.load_settings().unwrap();
+        assert_eq!((state.screens.len(), &state.screens["two"]), (2, &setup));
     }
 
     #[test]

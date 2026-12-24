@@ -57,6 +57,8 @@ jobs:
           tar -C dist -czf "dist/$name.tar.gz" "$name"
           PREFIX=$RUNNER_TEMP/prefix "dist/$name/install.sh"
           test -x "$RUNNER_TEMP/prefix/bin/openshow"
+          test -f "$RUNNER_TEMP/prefix/share/mime/packages/openshow.xml"
+          grep -q '^Exec=.*openshow" %f$' "$RUNNER_TEMP/prefix/share/applications/openshow.desktop"
       - uses: actions/upload-artifact@v7
         with:
           name: linux

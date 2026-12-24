@@ -4,6 +4,7 @@ pub mod app;
 pub mod backgrounds;
 pub mod db;
 pub mod import;
+pub mod instance;
 pub mod media;
 pub mod motion;
 pub mod object;

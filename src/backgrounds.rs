@@ -96,6 +96,12 @@ impl Clip {
     }
 }
 
+/// Whether a file is one of these, going by its name.
+pub fn is_clip(path: &Path) -> bool {
+    let ending = path.extension().is_some_and(|ending| ending == "webm" || ending == "jpg");
+    ending && path.file_stem().is_some_and(|name| CLIPS.iter().any(|clip| name == clip.file))
+}
+
 /// Who made the clip a theme shows, if it is one of these.
 pub fn credit(media: &Media) -> Option<&'static str> {
     let name = media.path.file_stem()?;
