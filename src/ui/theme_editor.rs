@@ -5,7 +5,7 @@ use super::{
     palette::palette,
     widgets::*,
 };
-use crate::{motion::Motion, slide::Theme};
+use crate::{backgrounds::credit, media::look::Look, motion::Motion, slide::Theme};
 use gpui_kit::{
     component::{
         color_picker::{ColorPicker, ColorPickerEvent, ColorPickerState},
@@ -81,6 +81,13 @@ impl ThemeEditor {
         cx.notify();
     }
 
+    fn look(&mut self, look: Look, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(media) = self.theme.media.clone() else { return };
+        let theme = self.theme.behind(media, look);
+        self.set_theme(theme.clone(), window, cx);
+        cx.emit(ThemeChanged(theme));
+    }
+
     /// Follows a change made elsewhere, such as a name adjusted to stay unique.
     pub fn set_theme(&mut self, theme: Theme, window: &mut Window, cx: &mut Context<Self>) {
         if theme == self.theme {
@@ -97,6 +104,11 @@ impl ThemeEditor {
         self.theme = theme;
         cx.notify();
     }
+}
+
+/// One step of five percent more or less.
+fn dimmer(dim: f32, step: f32) -> f32 {
+    ((dim * 20.0).round() + step).clamp(0.0, 18.0) / 20.0
 }
 
 impl Render for ThemeEditor {
@@ -150,6 +162,26 @@ impl Render for ThemeEditor {
                         cx.listener(|this, _, _, cx| this.change(cx, |t| t.shadow = !t.shadow)),
                     )),
             )
+            .children(theme.media.as_ref().map(|media| {
+                let name = media.path.file_name().unwrap_or_default().to_string_lossy();
+                line("Picture").child(div().flex_1().min_w_0().truncate().child(name.into_owned()))
+            }))
+            .children(theme.media.as_ref().map(|media| {
+                let media = media.clone();
+                line("Dimming")
+                    .child(step("dim-less", "−", |t| t.dim = dimmer(t.dim, -1.0)))
+                    .child(div().w_12().text_center().child(format!("{:.0}%", theme.dim * 100.0)))
+                    .child(step("dim-more", "+", |t| t.dim = dimmer(t.dim, 1.0)))
+                    .child(button("auto-look", None, "Automatic", false)
+                        .tooltip(tip_of("Choose dimming and text colour from the picture"))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            let look = Look::of(&media).unwrap_or_default();
+                            this.look(look, window, cx)
+                        })))
+            }))
+            .children(theme.media.as_ref().and_then(credit).map(|credit| {
+                div().pt_1().text_xs().text_color(rgb(palette().muted)).child(credit)
+            }))
             .child(
                 line("Background")
                     .child(ColorPicker::new(&self.colors[1]))
@@ -173,9 +205,5 @@ impl Render for ThemeEditor {
                         ))
                     })),
             )
-            .children(theme.media.as_ref().map(|media| {
-                let name = media.path.file_name().unwrap_or_default().to_string_lossy();
-                line("Picture").child(div().flex_1().min_w_0().truncate().child(name.into_owned()))
-            }))
     }
 }

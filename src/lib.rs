@@ -1,6 +1,7 @@
 //! OpenShow: worship presentation software.
 
 pub mod app;
+pub mod backgrounds;
 pub mod db;
 pub mod import;
 pub mod media;

@@ -25,7 +25,7 @@ use crate::{
         easyworship,
         song_file,
     },
-    media::{self, Media, MediaKind},
+    media::{self, Media, MediaKind, look::Look},
     output::{self, OutputView, Place},
     slide::{Slide, Theme, slide_view},
 };
@@ -118,6 +118,7 @@ pub struct Shell {
     presentations: Vec<(i64, Item)>,
     /// Slide strips of the preview and live areas, and what they last showed.
     strips: [(ScrollHandle, Option<usize>); 2],
+    theme_scroll: ScrollHandle,
     alert: Entity<InputState>,
     alert_target: AlertTarget,
     menu_bar: Entity<AppMenuBar>,
@@ -261,6 +262,7 @@ impl Shell {
             media_selected: None,
             trim,
             presentations: Vec::new(),
+            theme_scroll: ScrollHandle::new(),
             strips: Default::default(),
             alert,
             alert_target: AlertTarget::Live,
@@ -617,14 +619,20 @@ impl Shell {
                     this.status = Some(format!("Importing {title}…").into());
                     cx.notify();
                 });
-                let work = cx.background_spawn(async move { import_file(&path, presentation) });
+                let work = cx.background_spawn(async move {
+                    let files = import_file(&path, presentation)?;
+                    let themes = into == Import::Themes;
+                    let looks = files.iter().filter(|_| themes).map(Look::of);
+                    let looks = looks.collect::<anyhow::Result<Vec<_>>>()?;
+                    anyhow::Ok((files, looks))
+                });
                 let result = work.await;
                 let _ = this.update_in(cx, |this, window, cx| {
-                    let result = result.and_then(|files| {
-                        if into == Import::Themes {
-                            this.themes_from(&title, &files, window, cx)?;
+                    let result = result.map(|(files, looks)| {
+                        for (file, look) in files.iter().zip(looks) {
+                            this.theme_from(&title, file.clone(), look, window, cx);
                         }
-                        Ok(files)
+                        files
                     });
                     problems.extend(this.store_files(title, presentation, result, cx));
                 });
@@ -634,30 +642,21 @@ impl Shell {
         .detach();
     }
 
-    /// Adds a theme for every picture and video.
-    fn themes_from(
+    /// Adds the current theme once more, with something else behind the text.
+    fn theme_from(
         &mut self,
         title: &str,
-        files: &[Media],
+        media: Media,
+        look: Look,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> anyhow::Result<()> {
-        anyhow::ensure!(
-            files.iter().all(|file| file.kind != MediaKind::Audio),
-            "a sound cannot be a background"
-        );
+    ) {
         self.configure(window, cx, |state| {
-            for file in files {
-                state.add_theme(Theme {
-                    name: title.to_owned(),
-                    media: Some(file.clone()),
-                    shadow: true,
-                    ..state.current_theme().clone()
-                });
-            }
+            let theme = state.current_theme().behind(media, look);
+            state.add_theme(Theme { name: title.to_owned(), ..theme });
         });
+        self.theme_scroll.scroll_to_item(self.state.read(cx).theme);
         self.tab = Tab::Themes;
-        Ok(())
     }
 
     fn save_usage_report(&mut self, cx: &mut Context<Self>) {
@@ -721,16 +720,17 @@ impl Shell {
         let Some(entry) = entry.filter(|entry| entry.media.kind != MediaKind::Audio).cloned() else {
             return;
         };
-        self.configure(window, cx, |state| {
-            state.add_theme(Theme {
-                name: entry.title,
-                media: Some(entry.media),
-                shadow: true,
-                ..state.current_theme().clone()
+        let media = entry.media.clone();
+        // Large photos take a moment to read.
+        let look = cx.background_spawn(async move { Look::of(&media).unwrap_or_default() });
+        cx.spawn_in(window, async move |this, cx| {
+            let look = look.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.theme_from(&entry.title, entry.media, look, window, cx);
+                cx.notify();
             });
-        });
-        self.tab = Tab::Themes;
-        cx.notify();
+        })
+        .detach();
     }
 
     fn use_as_logo(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1853,7 +1853,8 @@ impl Shell {
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.configure(window, cx, |state| {
                                         state.add_theme(state.current_theme().clone())
-                                    })
+                                    });
+                                    this.theme_scroll.scroll_to_item(this.state.read(cx).theme)
                                 })))
                             .when(several, |this| {
                                 this.child(button("delete-theme", Some("trash"), "Delete", false)
@@ -1864,7 +1865,7 @@ impl Shell {
                                     })))
                             }),
                     )
-                    .child(grid("theme-grid").children(tiles)),
+                    .child(grid("theme-grid").track_scroll(&self.theme_scroll).children(tiles)),
             )
             .child(self.theme_editor.clone())
     }

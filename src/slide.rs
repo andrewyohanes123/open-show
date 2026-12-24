@@ -1,6 +1,6 @@
 //! Slides, themes and the renderer every screen shares.
 
-use crate::media::{Media, MediaKind};
+use crate::media::{Media, MediaKind, look::Look};
 use crate::motion::Motion;
 use crate::object::{Content, Frame, Object};
 use crate::text::{
@@ -33,6 +33,10 @@ pub struct Theme {
     /// Drawn movement, used while there is no `media`.
     #[serde(default)]
     pub motion: Option<Motion>,
+    /// Strength of the veil over `media`, black under light text and white
+    /// under dark text.
+    #[serde(default)]
+    pub dim: f32,
 }
 
 impl Theme {
@@ -43,6 +47,19 @@ impl Theme {
             color: self.color,
             bold: self.bold,
         }
+    }
+
+    /// This theme with a picture or video behind its text.
+    pub fn behind(&self, media: Media, look: Look) -> Theme {
+        let Look { color, dim } = look;
+        // Dark words need no shadow; it only smudges them.
+        let shadow = luminance(color) > 0.5;
+        Theme { media: Some(media), motion: None, color, dim, shadow, ..self.clone() }
+    }
+
+    fn veil(&self) -> Hsla {
+        let color = if luminance(self.color) > 0.5 { black() } else { white() };
+        color.opacity(self.dim.clamp(0.0, 1.0))
     }
 
     pub fn presets() -> Vec<Theme> {
@@ -57,6 +74,7 @@ impl Theme {
             margin: 64.0,
             media: None,
             motion,
+            dim: 0.0,
         };
         vec![
             theme("Dusk", (0x2b1f3d, 0x0e0a17), 0xffffff, true, true, None),
@@ -69,6 +87,12 @@ impl Theme {
             theme("Quiet waves", (0x0c3b46, 0x061a24), 0xf4fffb, true, true, Some(Motion::Waves)),
         ]
     }
+}
+
+/// Roughly how bright a colour is, from 0 to 1.
+fn luminance(color: u32) -> f32 {
+    let color = rgb(color);
+    0.3 * color.r + 0.59 * color.g + 0.11 * color.b
 }
 
 impl Default for Theme {
@@ -280,6 +304,7 @@ pub fn slide_at(slide: Option<Slide>, theme: Theme, moment: Moment) -> impl Into
     let own = slide.as_ref().and_then(|slide| slide.media.clone());
     // Backgrounds may be cropped; a picture shown for itself may not.
     let fit = if own.is_some() { ObjectFit::Contain } else { ObjectFit::Cover };
+    let veiled = own.is_none() && theme.dim > 0.0;
     let covered = own.is_some() || theme.media.is_some();
     let media = own.or_else(|| theme.media.clone());
     let pictures: Vec<Option<PathBuf>> = slide.iter().flat_map(|slide| &slide.objects)
@@ -314,6 +339,9 @@ pub fn slide_at(slide: Option<Slide>, theme: Theme, moment: Moment) -> impl Into
             if let Some(picture) = picture {
                 let area = fit.get_bounds(frame, picture.size(0));
                 let _ = window.paint_image(frame, area, Corners::default(), picture, 0, false);
+                if veiled {
+                    window.paint_quad(fill(frame, theme.veil()));
+                }
             }
             let Some(slide) = &slide else { return };
             let defaults = theme.text();

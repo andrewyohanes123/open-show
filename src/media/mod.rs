@@ -1,5 +1,6 @@
 //! Pictures, video, sound and imported PowerPoint files.
 
+pub mod look;
 mod pdf;
 pub mod player;
 

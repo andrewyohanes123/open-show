@@ -38,13 +38,19 @@ fn pipeline(path: &Path, sink: &AppSink, mute: bool) -> Result<Pipeline> {
 }
 
 /// Says what went wrong, naming the package to install when a decoder is absent.
-fn explain(error: String) -> String {
-    let needed = [("qtdemux", "gst-plugins-good"), ("avdec_h264", "gst-libav")];
-    let missing: Vec<_> = needed
-        .into_iter()
+fn explain(error: String, path: &Path) -> String {
+    let webm = path.extension().is_some_and(|ending| ending.eq_ignore_ascii_case("webm"));
+    let needed: &[_] = if webm {
+        &[("matroskademux", "gst-plugins-good"), ("vp9dec", "gst-plugins-good")]
+    } else {
+        &[("qtdemux", "gst-plugins-good"), ("avdec_h264", "gst-libav")]
+    };
+    let mut missing: Vec<_> = needed
+        .iter()
         .filter(|(element, _)| gst::ElementFactory::find(element).is_none())
-        .map(|(_, package)| package)
+        .map(|(_, package)| *package)
         .collect();
+    missing.dedup();
     if missing.is_empty() {
         return error;
     }
@@ -85,7 +91,7 @@ pub fn save_poster(video: &Path, poster: &Path) -> Result<()> {
             Some(gst::MessageView::Error(error)) => error.error().to_string(),
             _ => "this video cannot be decoded".to_owned(),
         };
-        bail!(explain(reason));
+        bail!(explain(reason, video));
     }
     if let Some(length) = pipeline.0.query_duration::<gst::ClockTime>() {
         let at = (length / 10).min(gst::ClockTime::from_seconds(2));
@@ -182,7 +188,7 @@ impl Player {
                 gst::MessageView::Eos(_) => ended = true,
                 gst::MessageView::AsyncDone(_) => ready = true,
                 gst::MessageView::Error(error) => {
-                    self.error = Some(explain(error.error().to_string()).into());
+                    self.error = Some(explain(error.error().to_string(), &self.media.path).into());
                     cx.notify();
                 }
                 _ => {}

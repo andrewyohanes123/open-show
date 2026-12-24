@@ -5,7 +5,7 @@ use anyhow::Result;
 use gpui_kit::{component::TitleBar, prelude::*, *};
 use openshow::{
     app::AppState,
-    db::Database,
+    db::{Database, data_dir},
     text::editor,
     ui::{commands, palette, shell::Shell},
 };
@@ -26,6 +26,11 @@ fn main() -> Result<()> {
         if let Err(error) = state.load_settings() {
             // Damaged settings must not keep a service from starting.
             eprintln!("using default settings: {error:#}");
+        }
+        // Without its files a background is only a colour, no reason to stop.
+        let backgrounds = data_dir().map(|dir| dir.join("backgrounds"));
+        if let Err(error) = backgrounds.and_then(|dir| state.add_backgrounds(&dir)) {
+            eprintln!("the moving backgrounds are not available: {error:#}");
         }
         let state = cx.new(|_| state);
         // Leaves room for the title bar and the taskbar on small screens.

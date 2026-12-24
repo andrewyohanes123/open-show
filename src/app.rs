@@ -1,6 +1,7 @@
 //! Application state: the schedule and what is being previewed and shown.
 
 use crate::{
+    backgrounds::CLIPS,
     db::{
         Database,
         bibles::{Bible, Reference, Verse, book_name},
@@ -416,6 +417,27 @@ impl AppState {
         Ok(())
     }
 
+    /// Adds a theme for each background that comes with this version, once:
+    /// a theme the operator deleted stays away.
+    pub fn add_backgrounds(&mut self, dir: &Path) -> Result<()> {
+        let mut known: Vec<String> = self.db.setting("backgrounds")?.unwrap_or_default();
+        let count = known.len();
+        for clip in &CLIPS {
+            let media = clip.install(dir)?;
+            if !known.iter().any(|name| name == clip.file) {
+                let mut theme = clip.theme(media);
+                theme.name = self.free_theme_name(&theme.name, None);
+                self.themes.push(theme);
+                known.push(clip.file.to_owned());
+            }
+        }
+        if known.len() > count {
+            self.db.set_setting("themes", &self.themes)?;
+            self.db.set_setting("backgrounds", &known)?;
+        }
+        Ok(())
+    }
+
     pub fn save_settings(&self) -> Result<()> {
         self.db.set_setting("themes", &self.themes)?;
         self.db.set_setting("theme", &self.theme)?;
@@ -774,5 +796,24 @@ mod tests {
         state.open_schedule(&path).unwrap();
         std::fs::remove_file(&path).unwrap();
         assert_eq!(state.schedule, saved);
+    }
+
+    #[test]
+    fn backgrounds_become_themes_once() {
+        let dir = std::env::temp_dir().join(format!("openshow-app-{}", std::process::id()));
+        let mut state = AppState::new(Database::in_memory().unwrap());
+        // Someone may already have used the name for a theme of their own.
+        state.themes[1].name = CLIPS[0].name.into();
+        let before = state.themes.len();
+        state.add_backgrounds(&dir).unwrap();
+        assert_eq!(state.themes.len(), before + CLIPS.len());
+        assert_eq!(state.themes[before].name, format!("{} 2", CLIPS[0].name));
+        assert_eq!(state.theme, 0);
+        state.remove_theme(before);
+        state.save_settings().unwrap();
+        state.load_settings().unwrap();
+        state.add_backgrounds(&dir).unwrap();
+        assert_eq!(state.themes.len(), before + CLIPS.len() - 1);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
