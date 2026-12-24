@@ -23,7 +23,13 @@ fn main() -> Result<()> {
             eprintln!("using default settings: {error:#}");
         }
         let state = cx.new(|_| state);
-        let bounds = Bounds::centered(None, size(px(1440.0), px(900.0)), cx);
+        // Leaves room for the title bar and the taskbar on small screens.
+        // Wayland does not say which display is the primary one.
+        let screen = cx.primary_display().or_else(|| cx.displays().into_iter().next());
+        let screen = screen.map(|display| display.bounds().size);
+        let screen = screen.unwrap_or(size(px(1600.0), px(1000.0)));
+        let fitting = size(px(1440.0).min(screen.width * 0.9), px(900.0).min(screen.height * 0.85));
+        let bounds = Bounds::centered(None, fitting, cx);
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             app_id: Some("openshow".into()),
