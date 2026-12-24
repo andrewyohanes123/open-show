@@ -14,20 +14,24 @@ actions!(
         Backspace, Delete, Newline, InsertTab, Left, Right, Up, Down, Home, End, WordLeft,
         WordRight, SelectLeft, SelectRight, SelectUp, SelectDown, SelectHome, SelectEnd,
         SelectWordLeft, SelectWordRight, SelectAll, Copy, Cut, Paste, Undo, Redo, ToggleBold,
-        ToggleItalic, ToggleUnderline, AlignLeft, AlignCenter, AlignRight, AlignJustify
+        ToggleItalic, ToggleUnderline, AlignLeft, AlignCenter, AlignRight, AlignJustify, Indent,
+        Outdent, SplitSlide
     ]
 );
 
-const CONTEXT: &str = "RichEditor";
+pub const CONTEXT: &str = "RichEditor";
+/// How far one press of Tab moves a line.
+const INDENT: f32 = 48.0;
 const UNDO_LIMIT: usize = 200;
 
+/// Binds the keys every text editor has. The others can be chosen by the
+/// operator, see `ui::commands`.
 pub fn init(cx: &mut App) {
     let context = Some(CONTEXT);
     cx.bind_keys([
         KeyBinding::new("backspace", Backspace, context),
         KeyBinding::new("delete", Delete, context),
         KeyBinding::new("enter", Newline, context),
-        KeyBinding::new("tab", InsertTab, context),
         KeyBinding::new("left", Left, context),
         KeyBinding::new("right", Right, context),
         KeyBinding::new("up", Up, context),
@@ -48,16 +52,7 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("ctrl-c", Copy, context),
         KeyBinding::new("ctrl-x", Cut, context),
         KeyBinding::new("ctrl-v", Paste, context),
-        KeyBinding::new("ctrl-z", Undo, context),
         KeyBinding::new("ctrl-shift-z", Redo, context),
-        KeyBinding::new("ctrl-y", Redo, context),
-        KeyBinding::new("ctrl-b", ToggleBold, context),
-        KeyBinding::new("ctrl-i", ToggleItalic, context),
-        KeyBinding::new("ctrl-u", ToggleUnderline, context),
-        KeyBinding::new("ctrl-l", AlignLeft, context),
-        KeyBinding::new("ctrl-e", AlignCenter, context),
-        KeyBinding::new("ctrl-r", AlignRight, context),
-        KeyBinding::new("ctrl-j", AlignJustify, context),
     ]);
 }
 
@@ -70,6 +65,11 @@ struct Snapshot {
 
 pub enum EditorEvent {
     Changed,
+    /// Everything from the cursor on belongs on a slide of its own.
+    Split,
+    /// The line at the cursor becomes the name of a new slide, which gets the
+    /// lines after it.
+    NameSlide,
 }
 
 pub struct RichEditor {
@@ -151,7 +151,7 @@ impl RichEditor {
     }
 
     pub fn set_zoom(&mut self, zoom: f32, cx: &mut Context<Self>) {
-        self.zoom = zoom.clamp(0.25, 2.0);
+        self.zoom = zoom;
         cx.notify();
     }
 
@@ -235,6 +235,53 @@ impl RichEditor {
 
     pub fn set_align(&mut self, align: Align, cx: &mut Context<Self>) {
         self.update_paragraphs(cx, |style| style.align = align);
+    }
+
+    /// Moves the selected lines by one step to the right.
+    fn indent(&mut self, cx: &mut Context<Self>) {
+        let limit = (self.text_width() / 2.0).max(0.0);
+        self.update_paragraphs(cx, |style| {
+            style.indent_left = (style.indent_left + INDENT).min(limit);
+        });
+    }
+
+    fn outdent(&mut self, cx: &mut Context<Self>) {
+        let range = self.selection();
+        let mut lines = range.start.paragraph..=range.end.paragraph;
+        let indented = |line: usize| self.document.paragraphs[line].style.indent_left > 0.0;
+        if lines.any(indented) {
+            self.update_paragraphs(cx, |style| {
+                // A hanging first line must stay on the slide.
+                let least = (-style.first_line).max(0.0);
+                style.indent_left = (style.indent_left - INDENT).max(least);
+            });
+        } else {
+            cx.emit(EditorEvent::NameSlide);
+        }
+    }
+
+    /// Takes everything after the selection out of the document. What is
+    /// selected is removed.
+    pub fn split_off(&mut self, cx: &mut Context<Self>) -> Document {
+        let range = self.selection();
+        let rest = self.document.split_off(range.end);
+        self.document.split_off(range.start);
+        self.move_to(self.document.end(), false, cx);
+        rest
+    }
+
+    /// Takes the line at the cursor and all after it out of the document.
+    /// Returns its text and the lines after it.
+    pub fn take_line(&mut self, cx: &mut Context<Self>) -> (String, Document) {
+        let line = self.head.paragraph;
+        let mut taken = self.document.paragraphs.split_off(line);
+        let name = taken.remove(0).text.trim().to_owned();
+        if self.document.paragraphs.is_empty() {
+            self.document = Document::default();
+        }
+        self.move_to(self.document.end(), false, cx);
+        let rest = if taken.is_empty() { Document::default() } else { Document { paragraphs: taken } };
+        (name, rest)
     }
 
     pub fn update_style(&mut self, cx: &mut Context<Self>, change: impl Fn(&mut SpanStyle)) {
@@ -641,7 +688,7 @@ impl Element for EditorElement {
         let (document, defaults, zoom) =
             (editor.document.clone(), editor.defaults.clone(), editor.zoom);
         let (range, head, marked) = (editor.selection(), editor.head, editor.marked.clone());
-        let palette = crate::ui::palette::PALETTE;
+        let accent = rgb(crate::ui::palette::DARK.accent);
         let rect = |x0: f32, x1: f32, y: f32, height: f32| {
             Bounds::new(
                 bounds.origin + point(px(x0 * zoom), px(y * zoom)),
@@ -668,7 +715,7 @@ impl Element for EditorElement {
             out
         };
         if range.start != range.end {
-            let color = Hsla::from(rgb(palette.accent)).opacity(0.38);
+            let color = Hsla::from(accent).opacity(0.38);
             for (from, to, y, height) in highlight(&range, window) {
                 window.paint_quad(fill(rect(from, to, y, height), color));
             }
@@ -678,7 +725,7 @@ impl Element for EditorElement {
         if let Some(marked) = marked {
             for (from, to, y, height) in highlight(&marked, window) {
                 let underline = rect(from, to, y + height - 2.0, 2.0);
-                window.paint_quad(fill(underline, rgb(palette.accent)));
+                window.paint_quad(fill(underline, accent));
             }
         }
         if focus.is_focused(window) {
@@ -687,7 +734,8 @@ impl Element for EditorElement {
             let line = &layout.lines[layout.line_index(head)];
             let mut caret = rect(x, x, line.y, line.height);
             caret.size.width = px(2.0);
-            window.paint_quad(fill(caret, rgb(palette.accent)));
+            // Any theme keeps its own text readable, so the caret borrows its colour.
+            window.paint_quad(fill(caret, rgb(defaults.color)));
         }
     }
 }
@@ -750,6 +798,9 @@ impl Render for RichEditor {
             .on_action::<Delete>(cx.listener(|this, _, _, cx| this.erase(true, cx)))
             .on_action::<Newline>(cx.listener(|this, _, _, cx| this.insert(this.selection(), "\n", cx)))
             .on_action::<InsertTab>(cx.listener(|this, _, _, cx| this.insert(this.selection(), "\t", cx)))
+            .on_action::<Indent>(cx.listener(|this, _, _, cx| this.indent(cx)))
+            .on_action::<Outdent>(cx.listener(|this, _, _, cx| this.outdent(cx)))
+            .on_action::<SplitSlide>(cx.listener(|_, _, _, cx| cx.emit(EditorEvent::Split)))
             .on_action::<Copy>(cx.listener(|this, _, _, cx| {
                 if this.anchor != this.head {
                     cx.write_to_clipboard(ClipboardItem::new_string(this.selected_text()));

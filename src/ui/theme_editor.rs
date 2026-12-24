@@ -2,7 +2,7 @@
 
 use super::{
     font_picker::{FontEvent, Fonts, font_picker, fonts},
-    palette::PALETTE,
+    palette::palette,
     widgets::*,
 };
 use crate::{motion::Motion, slide::Theme};
@@ -108,7 +108,7 @@ impl Render for ThemeEditor {
                 .gap_1()
                 .h_9()
                 .text_sm()
-                .child(div().w(px(88.0)).flex_none().text_color(rgb(PALETTE.muted)).child(label))
+                .child(div().w(px(88.0)).flex_none().text_color(rgb(palette().muted)).child(label))
         };
         let step = |id: &'static str, label, change: fn(&mut Theme)| {
             button(id, None, label, false)
@@ -125,7 +125,7 @@ impl Render for ThemeEditor {
             .pb_3()
             .overflow_y_scroll()
             .border_l_1()
-            .border_color(rgb(PALETTE.line))
+            .border_color(rgb(palette().line))
             .child(line("Name").child(div().flex_1().child(Input::new(&self.name))))
             .child(line("Font").child(font_picker(&self.font)))
             .child(

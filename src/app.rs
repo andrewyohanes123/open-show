@@ -289,6 +289,8 @@ pub struct AppState {
     pub selected: Option<usize>,
     pub preview: Option<Cue>,
     pub live: Option<Cue>,
+    /// Whether the arrow keys move the live slides rather than the preview.
+    pub on_live: bool,
     pub screen: Screen,
     pub themes: Vec<Theme>,
     pub theme: usize,
@@ -296,6 +298,8 @@ pub struct AppState {
     pub message: Option<String>,
     /// A child's number shown in the corner to call their parents.
     pub nursery: Option<String>,
+    /// Only for those on stage.
+    pub stage_message: Option<String>,
     /// Play whatever video or sound is live, one per distinct file: screens
     /// with their own theme may need a different background.
     pub players: Vec<Entity<Player>>,
@@ -478,11 +482,13 @@ impl AppState {
             selected: None,
             preview: None,
             live: None,
+            on_live: false,
             screen: Screen::default(),
             themes: Theme::presets(),
             theme: 0,
             message: None,
             nursery: None,
+            stage_message: None,
             players: Vec::new(),
             screens: BTreeMap::new(),
             logo: None,
@@ -516,6 +522,19 @@ impl AppState {
         if let Some(item) = self.schedule.get(index) {
             self.selected = Some(index);
             self.preview = Some(Cue { item: item.clone(), slide: 0 });
+            self.on_live = false;
+        }
+    }
+
+    /// Selects the item after or before the selected one, if there is any.
+    pub fn step_item(&mut self, delta: isize) {
+        let next = match self.selected {
+            Some(selected) => selected.checked_add_signed(delta),
+            None if delta < 0 => self.schedule.len().checked_sub(1),
+            None => Some(0),
+        };
+        if let Some(next) = next {
+            self.select(next);
         }
     }
 
@@ -541,6 +560,7 @@ impl AppState {
     pub fn show(&mut self, item: Item) {
         self.selected = None;
         self.preview = Some(Cue { item, slide: 0 });
+        self.on_live = false;
     }
 
     pub fn go_live(&mut self) {
@@ -556,15 +576,30 @@ impl AppState {
             }
         }
         self.live = Some(cue);
+        self.on_live = true;
         self.screen = Screen::Show;
         // Showing a countdown again starts it again.
         self.clock = None;
     }
 
-    /// Moves the live slide, or the preview while nothing is live.
+    /// The item the arrow keys move through: whichever was used last.
+    pub fn active(&mut self) -> Option<&mut Cue> {
+        match self.on_live {
+            true => self.live.as_mut().or(self.preview.as_mut()),
+            false => self.preview.as_mut().or(self.live.as_mut()),
+        }
+    }
+
     pub fn step(&mut self, delta: isize) {
-        if let Some(cue) = self.live.as_mut().or(self.preview.as_mut()) {
+        if let Some(cue) = self.active() {
             cue.step(delta);
+        }
+    }
+
+    /// Shows a slide of the active item, if it has that many.
+    pub fn go_to(&mut self, slide: usize) {
+        if let Some(cue) = self.active().filter(|cue| slide < cue.item.slides.len()) {
+            cue.slide = slide;
         }
     }
 
@@ -658,6 +693,31 @@ mod tests {
         let logged: i64 =
             state.db.conn.query_row("SELECT count(*) FROM usage_log", [], |r| r.get(0)).unwrap();
         assert_eq!(logged, 1);
+    }
+
+    #[test]
+    fn the_arrow_keys_follow_what_was_used_last() {
+        let mut state = state();
+        for _ in 0..2 {
+            state.add(Item::from_song(&song(), &Theme::default()));
+        }
+        state.select(0);
+        state.go_live();
+        // Choosing the next item prepares it without touching the live one.
+        state.step_item(1);
+        state.step(1);
+        let slides = |state: &AppState| {
+            (state.preview.as_ref().unwrap().slide, state.live.as_ref().unwrap().slide)
+        };
+        assert_eq!((state.selected, slides(&state)), (Some(1), (1, 0)));
+        state.step_item(1);
+        assert_eq!(state.selected, Some(1));
+        state.on_live = true;
+        state.go_to(1);
+        state.go_to(99);
+        assert_eq!(slides(&state), (1, 1));
+        state.step_item(-1);
+        assert_eq!((state.selected, state.on_live), (Some(0), false));
     }
 
     #[test]

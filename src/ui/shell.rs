@@ -1,7 +1,12 @@
 //! The main window: schedule, library, preview and live.
 
+mod alerts;
+mod chrome;
+
 use super::{
-    palette::PALETTE,
+    commands::{self, Command, Keys, Run, Scope, key_name},
+    palette::{self, Appearance, palette},
+    shortcuts::{ShortcutsDialog, ShortcutsEvent},
     song_editor::{SongEditor, SongEditorEvent, Target},
     theme_editor::{ThemeChanged, ThemeEditor},
     widgets::*,
@@ -21,19 +26,22 @@ use crate::{
         song_file,
     },
     media::{self, Media, MediaKind},
-    output::{self, OutputView},
+    output::{self, OutputView, Place},
     slide::{Theme, slide_view},
 };
 use gpui_kit::{
     component::{
         input::{Input, InputEvent, InputState},
+        menu::AppMenuBar,
         resizable::{ResizableState, h_resizable, resizable_panel, v_resizable},
         tooltip::Tooltip,
     },
     prelude::*,
     *,
 };
-use std::ops::Range;
+use alerts::AlertTarget;
+use chrome::Jump;
+use std::{ops::Range, path::PathBuf};
 
 const SEARCH_LIMIT: u32 = 200;
 
@@ -63,10 +71,27 @@ impl Render for Ghost {
             .py_1()
             .rounded_md()
             .text_sm()
-            .bg(rgb(PALETTE.accent))
-            .text_color(rgb(PALETTE.base))
+            .bg(rgb(palette().accent))
+            .text_color(rgb(palette().on_accent))
             .child(self.0.clone())
     }
+}
+
+/// What imported files become.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Import {
+    Media,
+    Presentation,
+    /// Media, and a theme with each of them behind the text.
+    Themes,
+}
+
+/// A dialog in front of the window.
+enum Overlay {
+    Shortcuts { dialog: Entity<ShortcutsDialog>, _events: Subscription },
+    Alerts,
+    /// Asks before unsaved changes are dropped.
+    NewSchedule,
 }
 
 pub struct Shell {
@@ -94,6 +119,9 @@ pub struct Shell {
     /// Slide strips of the preview and live areas, and what they last showed.
     strips: [(ScrollHandle, Option<usize>); 2],
     alert: Entity<InputState>,
+    alert_target: AlertTarget,
+    menu_bar: Entity<AppMenuBar>,
+    overlay: Option<Overlay>,
     song_editor: Option<(Entity<SongEditor>, Subscription)>,
     theme_editor: Entity<ThemeEditor>,
     /// Length of a new countdown, and the address of a page to capture.
@@ -101,8 +129,12 @@ pub struct Shell {
     page: Entity<InputState>,
     output_on: bool,
     outputs: Vec<OutputWindow>,
-    /// First half of a section shortcut such as `v2`.
-    pending: Option<char>,
+    /// Lets an output with the keyboard give commands.
+    runner: output::Runner,
+    jump: Option<Jump>,
+    /// The file the schedule was opened from or saved to, and its contents.
+    schedule_path: Option<PathBuf>,
+    saved: Vec<Item>,
     status: Option<SharedString>,
     _subscriptions: Vec<Subscription>,
 }
@@ -114,7 +146,7 @@ impl Shell {
         };
         let song_search = input("Search title, number or words");
         let verse_search = input("John 3:16, yoh 3:16-18 or a word");
-        let alert = input("Message or child number");
+        let alert = input("Type the message, then press Enter");
         let trim = [input("Start (s)"), input("End (s)")];
         let (countdown, page) = (input("5:00"), input("Web address"));
         let theme = state.read(cx).current_theme().clone();
@@ -138,7 +170,48 @@ impl Shell {
                 InputEvent::PressEnter { .. } => this.preview_reference(cx),
                 _ => {}
             }),
+            cx.subscribe_in(&alert, window, |this, _, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    this.show_alert(window, cx);
+                }
+            }),
+            cx.observe_window_appearance(window, |_, window, cx| {
+                let chosen = cx.try_global::<Appearance>().copied().unwrap_or_default();
+                palette::apply(chosen, window.appearance(), cx);
+            }),
         ];
+        // Before the menus and fields see it, so `V 2 Enter` stays together.
+        let (shell, own) = (cx.weak_entity(), window.window_handle());
+        cx.intercept_keystrokes(move |event, window, cx| {
+            let swapped = shell.read_with(cx, |shell, cx| shell.leaves_output(event, window, cx));
+            if swapped.unwrap_or(false) {
+                let shell = shell.clone();
+                cx.defer(move |cx| {
+                    let _ = own.update(cx, |_, window, cx| {
+                        shell.update(cx, |shell, cx| shell.swap_screens(window, cx))
+                    });
+                });
+                cx.stop_propagation();
+                return;
+            }
+            let taken = shell.update(cx, |shell, cx| {
+                let main = window.window_handle() == own;
+                if shell.overlay.is_some() {
+                    return main && shell.leave_overlay(&event.keystroke, window, cx);
+                }
+                let main = main && shell.focus.is_focused(window);
+                (main || shell.is_swapped(window)) && shell.jump_key(&event.keystroke, cx)
+            });
+            if taken.unwrap_or(false) {
+                cx.stop_propagation();
+            }
+        })
+        .detach();
+        cx.observe_window_bounds(window, |_, window, cx| {
+            // Measured once the new size is on the screen.
+            cx.on_next_frame(window, |this, window, cx| this.fit_panels(window, cx));
+        })
+        .detach();
         let (shell, own) = (cx.weak_entity(), window.window_handle());
         cx.observe_displays(move |_, cx| {
             let shell = shell.clone();
@@ -150,6 +223,16 @@ impl Shell {
         })
         .detach();
         let shell = cx.weak_entity();
+        let runner: output::Runner = std::rc::Rc::new(move |command, cx| {
+            let shell = shell.clone();
+            // Deferred, as the command may close the window it came from.
+            cx.defer(move |cx| {
+                let _ = own.update(cx, |_, window, cx| {
+                    shell.update(cx, |shell, cx| shell.run(command, window, cx))
+                });
+            });
+        });
+        let shell = cx.weak_entity();
         cx.on_window_closed(move |cx, id| {
             // Deferred, as the shell itself may be the one closing the window.
             let shell = shell.clone();
@@ -158,6 +241,8 @@ impl Shell {
             });
         })
         .detach();
+        let appearance = cx.try_global::<Appearance>().copied().unwrap_or_default();
+        chrome::load_menus(appearance, cx);
         let mut this = Self {
             state,
             focus: cx.focus_handle(),
@@ -178,13 +263,19 @@ impl Shell {
             presentations: Vec::new(),
             strips: Default::default(),
             alert,
+            alert_target: AlertTarget::Live,
+            menu_bar: AppMenuBar::new(cx),
+            overlay: None,
             song_editor: None,
             theme_editor,
             countdown,
             page,
             output_on: false,
             outputs: Vec::new(),
-            pending: None,
+            runner,
+            jump: None,
+            schedule_path: None,
+            saved: Vec::new(),
             status: None,
             _subscriptions: subscriptions,
         };
@@ -509,15 +600,16 @@ impl Shell {
     }
 
     /// Imports chosen files one by one, off the main thread.
-    fn import_files(&mut self, presentation: bool, cx: &mut Context<Self>) {
+    fn import_files(&mut self, into: Import, window: &mut Window, cx: &mut Context<Self>) {
         let picked = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
             multiple: true,
             prompt: None,
         });
-        cx.spawn(async move |this, cx| {
+        cx.spawn_in(window, async move |this, cx| {
             let Ok(Ok(Some(paths))) = picked.await else { return };
+            let presentation = into == Import::Presentation;
             let mut problems = Vec::new();
             for path in paths {
                 let title = path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
@@ -527,13 +619,45 @@ impl Shell {
                 });
                 let work = cx.background_spawn(async move { import_file(&path, presentation) });
                 let result = work.await;
-                let _ = this.update(cx, |this, cx| {
+                let _ = this.update_in(cx, |this, window, cx| {
+                    let result = result.and_then(|files| {
+                        if into == Import::Themes {
+                            this.themes_from(&title, &files, window, cx)?;
+                        }
+                        Ok(files)
+                    });
                     problems.extend(this.store_files(title, presentation, result, cx));
                 });
             }
             let _ = this.update(cx, |this, cx| this.imported(problems, cx));
         })
         .detach();
+    }
+
+    /// Adds a theme for every picture and video.
+    fn themes_from(
+        &mut self,
+        title: &str,
+        files: &[Media],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            files.iter().all(|file| file.kind != MediaKind::Audio),
+            "a sound cannot be a background"
+        );
+        self.configure(window, cx, |state| {
+            for file in files {
+                state.add_theme(Theme {
+                    name: title.to_owned(),
+                    media: Some(file.clone()),
+                    shadow: true,
+                    ..state.current_theme().clone()
+                });
+            }
+        });
+        self.tab = Tab::Themes;
+        Ok(())
     }
 
     fn save_usage_report(&mut self, cx: &mut Context<Self>) {
@@ -775,20 +899,27 @@ impl Shell {
     }
 
     fn save_schedule(&mut self, cx: &mut Context<Self>) {
-        let start = std::env::home_dir().unwrap_or_default();
-        let picked = cx.prompt_for_new_path(&start, Some("service.openshow"));
+        let start = self.schedule_path.as_deref().and_then(std::path::Path::parent);
+        let start = start.map(PathBuf::from).or_else(std::env::home_dir).unwrap_or_default();
+        let name = self.schedule_path.as_deref().and_then(std::path::Path::file_name);
+        let name = name.map_or("service.openshow".into(), |name| name.to_string_lossy());
+        let picked = cx.prompt_for_new_path(&start, Some(&name));
         cx.spawn(async move |this, cx| {
             if let Ok(Ok(Some(path))) = picked.await {
                 let path = named(path, "openshow");
-                let _ = this.update(cx, |this, cx| {
-                    let result = this.state.read(cx).save_schedule(&path);
-                    if this.report(result, cx).is_some() {
-                        this.status = Some(format!("Saved {}", path.display()).into());
-                    }
-                });
+                let _ = this.update(cx, |this, cx| this.write_schedule(path, cx));
             }
         })
         .detach();
+    }
+
+    fn write_schedule(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        let state = self.state.read(cx);
+        let (result, items) = (state.save_schedule(&path), state.schedule.clone());
+        if self.report(result, cx).is_some() {
+            self.status = Some(format!("Saved {}", path.display()).into());
+            (self.schedule_path, self.saved) = (Some(path), items);
+        }
     }
 
     fn open_schedule(&mut self, cx: &mut Context<Self>) {
@@ -807,11 +938,57 @@ impl Shell {
                         cx.notify();
                         state.open_schedule(&path)
                     });
-                    this.report(result, cx);
+                    if this.report(result, cx).is_some() {
+                        this.saved = this.state.read(cx).schedule.clone();
+                        this.schedule_path = Some(path);
+                    }
                 });
             }
         })
         .detach();
+    }
+
+    /// Starts over, but not without asking when that would lose something.
+    fn new_schedule(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.state.read(cx).schedule == self.saved {
+            self.clear_schedule(cx);
+        } else {
+            self.open_overlay(Overlay::NewSchedule, window, cx);
+        }
+    }
+
+    fn clear_schedule(&mut self, cx: &mut Context<Self>) {
+        (self.schedule_path, self.saved) = (None, Vec::new());
+        self.change(cx, |state| {
+            state.schedule.clear();
+            state.selected = None;
+        });
+    }
+
+    fn new_schedule_dialog(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let content = div()
+            .child(div().px_5().pb_5().text_sm().child(
+                "The schedule has changes that are not saved. Starting a new one drops them.",
+            ))
+            .child(
+                dialog_buttons()
+                    .child(outlined(button("keep", None, "Cancel", false)).on_click(
+                        cx.listener(|this, _, window, cx| this.close_overlay(window, cx)),
+                    ))
+                    .child(outlined(button("save-first", None, "Save…", false)).on_click(
+                        cx.listener(|this, _, window, cx| {
+                            this.close_overlay(window, cx);
+                            this.run(Command::SaveSchedule, window, cx);
+                        }),
+                    ))
+                    .child(button("drop", None, "New schedule", true).on_click(cx.listener(
+                        |this, _, window, cx| {
+                            this.close_overlay(window, cx);
+                            this.clear_schedule(cx);
+                        },
+                    ))),
+            );
+        dialog("Start a new schedule?", 460.0, content)
     }
 
     fn toggle_output(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -852,7 +1029,8 @@ impl Shell {
         wanted.retain(|display| self.output_on && display.setup.role != Role::Off);
         self.close_outputs_except(&wanted, cx);
         for display in wanted {
-            self.open_output(display, cx);
+            let place = if display.operator { Place::Window } else { Place::Screen };
+            self.open_output(display, place, cx);
         }
     }
 
@@ -864,14 +1042,57 @@ impl Shell {
         self.close_outputs_except(&wanted, cx);
         // Losing the projector must not throw a window over the controls.
         for display in wanted.into_iter().filter(|display| !display.operator) {
-            self.open_output(display, cx);
+            self.open_output(display, Place::Screen, cx);
         }
         cx.notify();
     }
 
+    /// With one monitor, puts the output in front of the controls, or takes it
+    /// away again. The same key works in both.
+    fn swap_screens(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(index) = self.outputs.iter().position(|output| output.place == Place::Swapped) {
+            let output = self.outputs.remove(index);
+            if let Some(handle) = output.handle {
+                let _ = handle.update(cx, |_, window, _| window.remove_window());
+            }
+            window.activate_window();
+            return;
+        }
+        let Some(display) = self.displays(window, cx).into_iter().find(|it| it.operator) else {
+            return;
+        };
+        if cx.displays().len() > 1 {
+            self.status = Some("The output has a screen of its own; use Output instead".into());
+            return;
+        }
+        // The window it may have here would only be in the way.
+        self.output_on = false;
+        self.sync_outputs(window, cx);
+        self.open_output(display, Place::Swapped, cx);
+    }
+
+    /// Escape always leads back from the output to the controls, whatever keys
+    /// were chosen, unless it was given another job.
+    fn leaves_output(&self, event: &KeystrokeEvent, window: &Window, cx: &App) -> bool {
+        let choices = &cx.global::<Keys>().choices;
+        event.keystroke.key == "escape"
+            && self.jump.is_none()
+            && self.is_swapped(window)
+            && choices.owner("escape", Command::NewSong).is_none()
+    }
+
+    fn is_swapped(&self, window: &Window) -> bool {
+        let id = window.window_handle().window_id();
+        self.outputs.iter().any(|output| {
+            output.place == Place::Swapped
+                && output.handle.is_some_and(|handle| handle.window_id() == id)
+        })
+    }
+
     fn close_outputs_except(&mut self, wanted: &[Display], cx: &mut Context<Self>) {
         self.outputs.retain(|output| {
-            let keep = wanted.iter().any(|display| display.key == output.key);
+            let keep = output.place == Place::Swapped
+                || wanted.iter().any(|display| display.key == output.key);
             if let Some(handle) = output.handle.filter(|_| !keep) {
                 let _ = handle.update(cx, |_, window, _| window.remove_window());
             }
@@ -879,13 +1100,13 @@ impl Shell {
         });
     }
 
-    fn open_output(&mut self, display: Display, cx: &mut Context<Self>) {
-        let Display { key, display, operator, .. } = display;
+    fn open_output(&mut self, display: Display, place: Place, cx: &mut Context<Self>) {
+        let Display { key, display, .. } = display;
         if self.outputs.iter().any(|output| output.key == key) {
             return;
         }
-        self.outputs.push(OutputWindow { key: key.clone(), windowed: operator, handle: None });
-        let opening = output::open(self.state.clone(), &display, operator, cx);
+        self.outputs.push(OutputWindow { key: key.clone(), place, handle: None });
+        let opening = output::open(self.state.clone(), &display, place, self.runner.clone(), cx);
         cx.spawn(async move |this, cx| {
             let opened = opening.await;
             let _ = this.update(cx, |this, cx| {
@@ -914,98 +1135,11 @@ impl Shell {
         };
         if let Some(index) = self.outputs.iter().position(closed) {
             let output = self.outputs.remove(index);
-            if output.windowed && self.outputs.is_empty() {
+            if output.place == Place::Window && self.outputs.is_empty() {
                 self.output_on = false;
             }
             cx.notify();
         }
-    }
-
-    fn key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        // Typing in a search box must never move the live slide.
-        let modifiers = event.keystroke.modifiers;
-        if !self.focus.is_focused(window) || modifiers.control || modifiers.alt || modifiers.platform {
-            return;
-        }
-        let key = event.keystroke.key.as_str();
-        let pending = self.pending.take();
-        match key {
-            "right" | "down" | "space" | "pagedown" => self.change(cx, |state| state.step(1)),
-            "left" | "up" | "pageup" => self.change(cx, |state| state.step(-1)),
-            "enter" => self.change(cx, AppState::go_live),
-            "escape" => self.change(cx, |state| state.toggle_screen(Screen::Black)),
-            "v" | "c" | "b" => {
-                self.pending = key.chars().next();
-                // A lone "c" already means the only chorus.
-                if key == "c" {
-                    self.jump('c', 1, cx);
-                }
-            }
-            digit => {
-                if let (Some(letter), Ok(number)) = (pending, digit.parse()) {
-                    self.jump(letter, number, cx);
-                }
-            }
-        }
-    }
-
-    fn jump(&mut self, letter: char, number: usize, cx: &mut Context<Self>) {
-        self.change(cx, |state| {
-            if let Some(cue) = state.live.as_mut().or(state.preview.as_mut())
-                && let Some(slide) = cue.item.section(letter, number)
-            {
-                cue.slide = slide;
-            }
-        });
-    }
-
-    fn top_bar(&self, narrow: bool, cx: &mut Context<Self>) -> impl IntoElement {
-        let state = self.state.read(cx);
-        let screen = |id: &'static str, glyph, label, value: Screen| {
-            button(id, Some(glyph), label, state.screen == value)
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.change(cx, |state| state.toggle_screen(value))
-                }))
-        };
-        // Beside another window only the buttons for the screens keep words.
-        let compact = move |id: &'static str, glyph, label, on| match narrow {
-            true => icon_button(id, glyph, label, on),
-            false => button(id, Some(glyph), label, on),
-        };
-        let alert = |id: &'static str, glyph, label, on: bool, set: fn(&mut AppState, Option<String>)| {
-            compact(id, glyph, label, on).on_click(cx.listener(move |this, _, _, cx| {
-                let text = this.alert.read(cx).value().trim().to_owned();
-                this.change(cx, |state| set(state, (!on && !text.is_empty()).then_some(text)))
-            }))
-        };
-        div()
-            .flex()
-            .flex_none()
-            .items_center()
-            .gap_1()
-            .h_12()
-            .px_3()
-            .bg(rgb(PALETTE.panel))
-            .border_b_1()
-            .border_color(rgb(PALETTE.line))
-            .child(div().pr_3().font_weight(FontWeight::BOLD).child("OpenShow"))
-            .child(compact("open", "folder-open", "Open", false)
-                .on_click(cx.listener(|this, _, _, cx| this.open_schedule(cx))))
-            .child(compact("save", "save", "Save", false)
-                .on_click(cx.listener(|this, _, _, cx| this.save_schedule(cx))))
-            .child(div().flex_1())
-            .child(div().w(px(220.0)).child(Input::new(&self.alert)))
-            .child(alert("message", "message-square-text", "Message", state.message.is_some(),
-                |state, text| state.message = text))
-            .child(alert("nursery", "bell-ring", "Nursery", state.nursery.is_some(),
-                |state, text| state.nursery = text))
-            .child(div().flex_1())
-            .child(screen("logo", "image", "Logo", Screen::Logo))
-            .child(screen("clear", "eraser", "Clear text", Screen::Clear))
-            .child(screen("black", "monitor-off", "Black", Screen::Black))
-            .child(div().w_px().h_5().mx_1().bg(rgb(PALETTE.line)))
-            .child(button("output", Some("monitor-play"), "Output", self.output_on)
-                .on_click(cx.listener(|this, _, window, cx| this.toggle_output(window, cx))))
     }
 
     fn schedule(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1020,7 +1154,7 @@ impl Shell {
                 Kind::Presentation => "presentation",
             };
             row(("entry", index), selected == Some(index))
-                .child(icon(glyph).text_color(rgb(PALETTE.muted)))
+                .child(icon(glyph).text_color(rgb(palette().muted)))
                 .child(div().flex_1().min_w_0().truncate().child(title.clone()))
                 .child(icon_button(("remove", index), "x", "Remove from the schedule", false).on_click(cx.listener(
                     move |this, _, _, cx| {
@@ -1046,8 +1180,7 @@ impl Shell {
             .size_full()
             .flex()
             .flex_col()
-            .bg(rgb(PALETTE.panel))
-            .child(heading("Schedule", PALETTE.muted))
+            .child(heading("Schedule", palette().muted))
             .child(
                 div()
                     .id("schedule")
@@ -1055,7 +1188,7 @@ impl Shell {
                     .min_h_0()
                     .overflow_y_scroll()
                     .p_2()
-                    .drag_over::<Dragged>(|style, _, _, _| style.bg(rgb(PALETTE.raised)))
+                    .drag_over::<Dragged>(|style, _, _, _| style.bg(rgb(palette().raised)))
                     .on_drop(cx.listener(move |this, dragged: &Dragged, _, cx| {
                         this.drop_on_schedule(dragged, count.saturating_sub(1), cx)
                     }))
@@ -1078,33 +1211,37 @@ impl Shell {
         }
     }
 
-    fn stage(&self, live: bool, cx: &mut Context<Self>) -> impl IntoElement {
+    fn stage(&self, live: bool, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // A low window keeps its height for the slide itself.
+        let tile = if window.viewport_size().height < px(760.0) { 92.0 } else { 148.0 };
         let state = self.state.read(cx);
         let cue: Option<&Cue> = if live { state.live.as_ref() } else { state.preview.as_ref() };
-        let color = if live { PALETTE.live } else { PALETTE.accent };
+        let color = if live { palette().live } else { palette().accent };
         let title = if live { "Live" } else { "Preview" };
         let hidden = live && state.screen != Screen::Show;
+        let active = cue.is_some() && live == state.on_live;
         let tiles = cue.into_iter().flat_map(|cue| {
             cue.item.slides.iter().enumerate().map(|(index, slide)| {
                 let current = index == cue.slide;
                 div()
                     .id((title, index))
-                    .w(px(148.0))
+                    .w(px(tile))
                     .flex_none()
                     .cursor_pointer()
                     .child(
                         div()
-                            .h(px(83.0))
+                            .h(px(tile * 9.0 / 16.0))
                             .border_2()
-                            .border_color(rgb(if current { color } else { PALETTE.line }))
+                            .border_color(rgb(if current { color } else { palette().line }))
                             .child(slide_view(Some(slide.clone()), cue.item.theme.clone())),
                     )
-                    .child(div().pt_1().text_xs().truncate().text_color(rgb(PALETTE.muted))
+                    .child(div().pt_1().text_xs().truncate().text_color(rgb(palette().muted))
                         .child(slide.label.clone()))
                     .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
                         window.focus(&this.focus, cx);
                         let double = event.click_count() == 2;
                         this.change(cx, |state| {
+                            state.on_live = live;
                             let cue = if live { &mut state.live } else { &mut state.preview };
                             if let Some(cue) = cue {
                                 cue.slide = index;
@@ -1125,97 +1262,128 @@ impl Shell {
             .flex_col()
             .child(
                 heading(title, color)
+                    // The arrow keys move through this one.
+                    .when(active, |this| {
+                        this.child(
+                            div()
+                                .id(("active", usize::from(live)))
+                                .tooltip(tip_of("The arrow keys move through these slides"))
+                                .child(icon("keyboard").text_color(rgb(palette().muted))),
+                        )
+                    })
                     .child(div().flex_1().min_w_0().truncate().font_weight(FontWeight::NORMAL)
-                        .text_color(rgb(PALETTE.muted)).child(name))
+                        .text_color(rgb(palette().muted)).child(name))
                     .when_some(clip, |this, (clip, paused)| {
                         let (glyph, label) =
                             if paused { ("play", "Play") } else { ("pause", "Pause") };
-                        this.child(button("pause", Some(glyph), label, false).on_click(
+                        this.child(button("pause", Some(glyph), label, false).h_7().on_click(
                             move |_, _, cx| clip.update(cx, |clip, cx| clip.toggle_pause(cx)),
                         ))
                     })
                     .when(!live, |this| {
                         this.child(button("go-live", Some("play"), "Go live", cue.is_some())
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                window.focus(&this.focus, cx);
-                                this.change(cx, AppState::go_live)
-                            })))
+                            .h_7()
+                            .tooltip(command_tip(Command::GoLive, cx))
+                            .on_click(Self::runs(Command::GoLive, cx)))
                     }),
             )
-            .child(div().flex_1().min_h_0().p_3().bg(rgb(PALETTE.field)).children(cue.map(|cue| {
+            .child(div().flex_1().min_h_0().p_3().bg(rgb(palette().field)).children(cue.map(|cue| {
                 let slide = if live { state.live_slide() } else { cue.current().cloned() };
-                slide_view(slide.filter(|_| !hidden), cue.item.theme.clone())
+                match state.screen {
+                    Screen::Black if live => div().size_full().bg(black()).into_any_element(),
+                    Screen::Logo if live => output::logo(&state.logo, px(40.0)),
+                    _ => slide_view(slide.filter(|_| !hidden), cue.item.theme.clone())
+                        .into_any_element(),
+                }
             })))
             .child(
                 div()
                     .id(if live { "live-tiles" } else { "preview-tiles" })
-                    .h(px(126.0))
+                    .h(px(tile * 9.0 / 16.0 + 43.0))
                     .flex_none()
                     .flex()
                     .gap_2()
                     .p_2()
                     .overflow_x_scroll()
                     .track_scroll(&self.strips[usize::from(live)].0)
-                    .bg(rgb(PALETTE.panel))
                     .children(tiles),
             )
     }
 
+    /// Keeps the lists from crowding out the slides in a window made smaller.
+    fn fit_panels(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let room = window.viewport_size();
+        for (group, panel, most) in [(0, 0, room.width * 0.3), (1, 1, room.height * 0.4)] {
+            self.splits[group].update(cx, |split, cx| {
+                if split.sizes().get(panel).is_some_and(|size| *size > most) {
+                    split.resize_panel(panel, most, window, cx);
+                }
+            });
+        }
+    }
+
     fn library(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let mut players = self.state.read(cx).players.iter();
-        let playback_error = players.find_map(|player| player.read(cx).error.clone());
         let body = match self.tab {
-            Tab::Songs => self.song_list(cx).into_any_element(),
+            Tab::Songs => self.song_list(window, cx).into_any_element(),
             Tab::Scriptures => self.verse_list(cx).into_any_element(),
             Tab::Media => self.media_list(cx).into_any_element(),
             Tab::Presentations => self.presentation_list(cx).into_any_element(),
             Tab::Themes => self.theme_list(cx).into_any_element(),
             Tab::Screens => self.screen_list(window, cx).into_any_element(),
         };
-        let tab = |id: &'static str, glyph, label, value: Tab| {
-            button(id, Some(glyph), label, self.tab == value).on_click(cx.listener(
-                move |this, _, _, cx| {
-                    this.tab = value;
-                    cx.notify();
-                },
-            ))
+        let tab = |glyph, command: Command, value: Tab| {
+            let on = self.tab == value;
+            let ink = if on { palette().text } else { palette().muted };
+            div()
+                .id(command.id())
+                .relative()
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap_2()
+                .h_10()
+                .px_3()
+                .text_sm()
+                .cursor_pointer()
+                .text_color(rgb(ink))
+                .hover(|style| style.text_color(rgb(palette().text)))
+                .when(on, |this| {
+                    this.font_weight(FontWeight::SEMIBOLD).child(
+                        div().absolute().bottom_0().left_3().right_3().h(px(3.0)).rounded_full()
+                            .bg(rgb(palette().accent)),
+                    )
+                })
+                .child(icon(glyph).text_color(rgb(ink)))
+                .child(command.label())
+                .tooltip(command_tip(command, cx))
+                .on_click(Self::runs(command, cx))
         };
         div()
             .size_full()
             .flex()
             .flex_col()
-            .bg(rgb(PALETTE.base))
             .child(
                 div()
                     .flex()
                     .flex_none()
-                    .items_center()
-                    .gap_1()
-                    .h_10()
-                    .px_2()
-                    .child(tab("songs", "music", "Songs", Tab::Songs))
-                    .child(tab("scriptures", "book-open-text", "Scriptures", Tab::Scriptures))
-                    .child(tab("media", "image", "Media", Tab::Media))
-                    .child(tab("presentations", "presentation", "Presentations", Tab::Presentations))
-                    .child(tab("themes", "palette", "Themes", Tab::Themes))
-                    .child(tab("screens", "monitor", "Screens", Tab::Screens))
-                    .child(div().flex_1())
-                    .children(playback_error.map(|error| {
-                        div().text_xs().text_color(rgb(PALETTE.live)).child(error)
-                    }))
-                    .children(self.status.clone().map(|status| {
-                        div()
-                            .min_w_0()
-                            .truncate()
-                            .text_xs()
-                            .text_color(rgb(PALETTE.muted))
-                            .child(status)
-                    })),
+                    .px_1()
+                    .mb_2()
+                    .border_b_1()
+                    .border_color(rgb(palette().line))
+                    .child(tab("music", Command::ShowSongs, Tab::Songs))
+                    .child(tab("book-open-text", Command::ShowScriptures, Tab::Scriptures))
+                    .child(tab("image", Command::ShowMedia, Tab::Media))
+                    .child(tab("presentation", Command::ShowPresentations, Tab::Presentations))
+                    .child(tab("palette", Command::ShowThemes, Tab::Themes))
+                    .child(tab("monitor", Command::ShowScreens, Tab::Screens)),
             )
             .child(div().flex_1().min_h_0().child(body))
     }
 
-    fn song_list(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn song_list(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // The tools that are used least give up their names first.
+        let narrow = window.viewport_size().width < px(1180.0);
+        let name = move |name: &'static str| if narrow { "" } else { name };
         let list = uniform_list(
             "song-list",
             self.songs.len(),
@@ -1232,9 +1400,9 @@ impl Shell {
                         };
                         row(("song", index), this.song == Some(id))
                             .child(div().flex_1().min_w_0().truncate().child(title.clone()))
-                            .child(div().w(px(260.0)).truncate().text_color(rgb(PALETTE.muted))
+                            .child(div().w(px(260.0)).truncate().text_color(rgb(palette().muted))
                                 .child(song.author))
-                            .child(div().w(px(120.0)).truncate().text_color(rgb(PALETTE.muted))
+                            .child(div().w(px(120.0)).truncate().text_color(rgb(palette().muted))
                                 .child(place))
                             .child(icon_button(("add-song", index), "plus", "Add to the schedule", false).on_click(
                                 cx.listener(move |this, _, _, cx| {
@@ -1270,32 +1438,28 @@ impl Shell {
                     .gap_1()
                     .px_2()
                     .pb_2()
-                    .child(div().w(px(320.0)).child(Input::new(&self.song_search)))
-                    .child(button("new-song", Some("plus"), "New song", false).on_click(
-                        cx.listener(|this, _, window, cx| {
-                            let theme = this.state.read(cx).current_theme().clone();
-                            this.edit(Song::default(), Target::Library, false, theme, window, cx)
-                        }),
-                    ))
+                    .child(div().w(px(320.0)).min_w(px(180.0)).child(Input::new(&self.song_search)))
+                    .child(button("new-song", Some("plus"), "New song", false)
+                        .on_click(Self::runs(Command::NewSong, cx)))
                     .child(button("edit-song", Some("pencil"), "Edit", false).on_click(
                         cx.listener(|this, _, window, cx| this.edit_library_song(window, cx)),
                     ))
-                    .child(button("import-songs", Some("file-down"), "Import songs", false)
+                    .child(button("import-songs", Some("file-down"), name("Import songs"), false)
                         .tooltip(|window, cx| {
                             Tooltip::new(
-                                "Text, RTF, OpenLyrics, OpenSong, a ZIP of them, \
+                                "Import songs: text, RTF, OpenLyrics, OpenSong, a ZIP of them, \
                                  or an EasyWorship profile or schedule",
                             )
                             .build(window, cx)
                         })
                         .on_click(cx.listener(|this, _, _, cx| this.import_songs(cx))))
-                    .child(button("export-songs", Some("file-up"), "Export to EasyWorship", false)
+                    .child(button("export-songs", Some("file-up"), name("Export to EasyWorship"), false)
+                        .tooltip(command_tip(Command::ExportSongs, cx))
                         .on_click(cx.listener(|this, _, _, cx| this.export_songs(cx))))
                     .child(div().flex_1())
-                    .child(button("usage", Some("file-spreadsheet"), "Usage report", false)
-                        .on_click(cx.listener(|this, _, _, cx| this.save_usage_report(cx))))
-                    .child(div().text_xs().text_color(rgb(PALETTE.muted))
-                        .child(format!("{} songs", self.songs.len()))),
+                    .child(button("usage", Some("file-spreadsheet"), name("Usage report"), false)
+                        .tooltip(command_tip(Command::UsageReport, cx))
+                        .on_click(cx.listener(|this, _, _, cx| this.save_usage_report(cx)))),
             )
             .when(!self.found.is_empty(), |this| {
                 let presentations = self.found.iter().filter(|file| file.is_presentation()).count();
@@ -1315,7 +1479,7 @@ impl Shell {
                         .px_3()
                         .py_1()
                         .rounded_md()
-                        .bg(rgb(PALETTE.raised))
+                        .bg(rgb(palette().raised))
                         .text_sm()
                         .child(div().flex_1().min_w_0().truncate().child(offer))
                         .child(button("add-found", Some("plus"), "Add them", false)
@@ -1338,7 +1502,7 @@ impl Shell {
             let place = self.versions.iter().position(|chosen| *chosen == id);
             row(("bible", index), place.is_some())
                 .child(div().w_12().font_weight(FontWeight::SEMIBOLD).child(bible.abbreviation.clone()))
-                .child(div().flex_1().min_w_0().truncate().text_color(rgb(PALETTE.muted))
+                .child(div().flex_1().min_w_0().truncate().text_color(rgb(palette().muted))
                     .child(bible.name.clone()))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     match this.versions.iter().position(|chosen| *chosen == id) {
@@ -1367,8 +1531,8 @@ impl Shell {
                 div()
                     .child(
                         row(("offer", index), open)
-                            .text_color(rgb(PALETTE.muted))
-                            .child(icon(glyph).text_color(rgb(PALETTE.muted)))
+                            .text_color(rgb(palette().muted))
+                            .child(icon(glyph).text_color(rgb(palette().muted)))
                             .child(div().w_10().child(offer.abbreviation))
                             .child(div().flex_1().min_w_0().truncate().child(offer.name))
                             .on_click(cx.listener(move |this, _, _, cx| {
@@ -1385,7 +1549,7 @@ impl Shell {
                                 .gap_1()
                                 .text_xs()
                                 .child(offer.license)
-                                .child(div().text_color(rgb(PALETTE.muted)).child(offer.attribution))
+                                .child(div().text_color(rgb(palette().muted)).child(offer.attribution))
                                 .child(button(("accept", index), None, action, true).on_click(
                                     cx.listener(move |this, _, _, cx| this.add_bible(index, cx)),
                                 )),
@@ -1421,7 +1585,7 @@ impl Shell {
                         );
                         row(("verse", index), false)
                             .child(div().w(px(150.0)).flex_none().truncate()
-                                .text_color(rgb(PALETTE.accent)).child(place))
+                                .text_color(rgb(palette().accent)).child(place))
                             .child(div().flex_1().min_w_0().truncate().child(verse.text))
                             .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
                                 window.focus(&this.focus, cx);
@@ -1522,7 +1686,7 @@ impl Shell {
                     .px_2()
                     .pb_2()
                     .child(button("import-media", Some("file-down"), "Import files", false)
-                        .on_click(cx.listener(|this, _, _, cx| this.import_files(false, cx))))
+                        .on_click(Self::runs(Command::ImportMedia, cx)))
                     .child(div().w(px(80.0)).child(Input::new(&self.countdown)))
                     .child(button("countdown", Some("timer"), "Countdown", false)
                         .on_click(cx.listener(|this, _, _, cx| this.show_countdown(cx))))
@@ -1618,16 +1782,11 @@ impl Shell {
             .flex_col()
             .child(
                 div().flex().flex_none().gap_1().px_2().pb_2().child(
-                    button("new-deck", Some("plus"), "New presentation", false).on_click(
-                        cx.listener(|this, _, window, cx| {
-                            let theme = this.state.read(cx).current_theme().clone();
-                            let target = Target::Presentation(None);
-                            this.edit(Song::default(), target, true, theme, window, cx)
-                        }),
-                    ),
+                    button("new-deck", Some("plus"), "New presentation", false)
+                        .on_click(Self::runs(Command::NewPresentation, cx)),
                 ).child(
                     button("import-deck", Some("file-down"), "Import PowerPoint", false)
-                        .on_click(cx.listener(|this, _, _, cx| this.import_files(true, cx))),
+                        .on_click(Self::runs(Command::ImportPresentation, cx)),
                 ),
             )
             .child(grid("deck-grid").children(tiles).when(self.presentations.is_empty(), |this| {
@@ -1652,7 +1811,7 @@ impl Shell {
                     div()
                         .h(px(99.0))
                         .border_2()
-                        .border_color(rgb(if current { PALETTE.accent } else { PALETTE.line }))
+                        .border_color(rgb(if current { palette().accent } else { palette().line }))
                         .child(slide_view(Some(slide), theme.clone())),
                 )
                 .child(div().pt_1().text_sm().truncate().child(theme.name.clone()))
@@ -1688,6 +1847,8 @@ impl Shell {
                             .gap_1()
                             .px_2()
                             .pb_2()
+                            .child(button("file-themes", Some("image-plus"), "New from picture or video", false)
+                                .on_click(Self::runs(Command::ThemesFromFiles, cx)))
                             .child(button("copy-theme", Some("copy-plus"), "Duplicate", false)
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.configure(window, cx, |state| {
@@ -1757,10 +1918,12 @@ impl Shell {
                 .flex_col()
                 .gap_2()
                 .p_3()
-                .rounded_lg()
-                .bg(rgb(PALETTE.panel))
+                .rounded(CORNER * 2.0)
+                .border_1()
+                .border_color(rgb(palette().line))
+                .bg(rgb(palette().base))
                 .child(div().font_weight(FontWeight::SEMIBOLD).child(title))
-                .child(div().text_xs().text_color(rgb(PALETTE.muted)).child(note))
+                .child(div().text_xs().text_color(rgb(palette().muted)).child(note))
                 .child(
                     div()
                         .flex()
@@ -1770,7 +1933,7 @@ impl Shell {
                         .child(role("role-stage", "mic-vocal", "Stage", Role::Stage)),
                 )
                 .when(setup.role == Role::Audience, |this| {
-                    this.child(div().text_xs().text_color(rgb(PALETTE.muted)).child("Look")).child(
+                    this.child(div().text_xs().text_color(rgb(palette().muted)).child("Look")).child(
                         div()
                             .id(("screen-themes", index))
                             .flex_1()
@@ -1791,7 +1954,7 @@ impl Shell {
 struct OutputWindow {
     /// The display it is on.
     key: String,
-    windowed: bool,
+    place: Place,
     /// `None` while the window is still opening.
     handle: Option<WindowHandle<OutputView>>,
 }
@@ -1851,7 +2014,7 @@ fn tile(
     item: &Item,
     selected: bool,
 ) -> Stateful<Div> {
-    let border = if selected { PALETTE.accent } else { PALETTE.line };
+    let border = if selected { palette().accent } else { palette().line };
     div()
         .id(id)
         .w(px(176.0))
@@ -1870,7 +2033,7 @@ fn tile(
                 .items_center()
                 .gap_1()
                 .text_sm()
-                .child(icon(glyph).text_color(rgb(PALETTE.muted)))
+                .child(icon(glyph).text_color(rgb(palette().muted)))
                 .child(div().flex_1().min_w_0().truncate().child(item.title.clone())),
         )
 }
@@ -1882,13 +2045,19 @@ fn row(id: impl Into<ElementId>, selected: bool) -> Stateful<Div> {
         .items_center()
         .gap_2()
         .w_full()
+        .relative()
         .h_8()
-        .px_2()
-        .rounded_md()
+        .px_3()
+        .rounded(CORNER)
         .text_sm()
         .cursor_pointer()
-        .when(selected, |this| this.bg(rgb(PALETTE.raised)))
-        .hover(|style| style.bg(rgb(PALETTE.raised)))
+        .when(selected, |this| {
+            this.bg(rgb(palette().raised)).child(
+                div().absolute().left_0().top_2().bottom_2().w(px(3.0)).rounded_full()
+                    .bg(rgb(palette().accent)),
+            )
+        })
+        .hover(|style| style.bg(rgb(palette().raised)))
 }
 
 fn ghost(dragged: &Dragged, cx: &mut App) -> Entity<Ghost> {
@@ -1899,18 +2068,31 @@ fn ghost(dragged: &Dragged, cx: &mut App) -> Entity<Ghost> {
 
 impl Render for Shell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let library = (window.viewport_size().height * 0.38).clamp(px(200.0), px(360.0));
         let content = match &self.song_editor {
             Some((editor, _)) => editor.clone().into_any_element(),
             None => div()
                 .size_full()
                 .flex()
                 .flex_col()
-                .child(self.top_bar(window.viewport_size().width < px(1000.0), cx))
+                // A dialog keeps the keyboard to itself.
+                .when(self.overlay.is_none(), |this| this.key_context(Scope::MAIN))
+                .track_focus(&self.focus)
+                .on_action(cx.listener(|this, command: &Run, window, cx| {
+                    this.run(command.0, window, cx)
+                }))
+                .child(self.title_bar(cx))
+                .child(self.command_bar(window, cx))
                 .child(
-                    div().flex_1().min_h_0().child(
+                    div().flex_1().min_h_0().px(px(5.0)).child(
                         h_resizable("columns")
                             .with_state(&self.splits[0])
-                            .child(resizable_panel().size(px(270.0)).child(self.schedule(cx)))
+                            .child(
+                                resizable_panel()
+                                    .size(px(270.0))
+                                    .fixed()
+                                    .child(card(self.schedule(cx))),
+                            )
                             .child(
                                 resizable_panel().child(
                                     v_resizable("rows")
@@ -1918,22 +2100,29 @@ impl Render for Shell {
                                         .child(resizable_panel().child(
                                             h_resizable("stages")
                                                 .with_state(&self.splits[2])
-                                                .child(resizable_panel().child(self.stage(false, cx)))
-                                                .child(resizable_panel().child(self.stage(true, cx))),
+                                                .child(resizable_panel().child(card(self.stage(false, window, cx))))
+                                                .child(resizable_panel().child(card(self.stage(true, window, cx)))),
                                         ))
-                                        .child(resizable_panel().size(px(320.0)).child(self.library(window, cx))),
+                                        .child(
+                                            // Bigger windows give their room to the slides.
+                                            resizable_panel()
+                                                .size(library)
+                                                .fixed()
+                                                .child(card(self.library(window, cx))),
+                                        ),
                                 ),
                             ),
                     ),
                 )
+                .child(self.status_bar(cx))
                 .into_any_element(),
         };
         div()
+            .relative()
             .size_full()
-            .track_focus(&self.focus)
-            .on_key_down(cx.listener(Self::key_down))
-            .bg(rgb(PALETTE.base))
-            .text_color(rgb(PALETTE.text))
+            .bg(rgb(palette().base))
+            .text_color(rgb(palette().text))
             .child(content)
+            .children(self.overlay_view(cx))
     }
 }

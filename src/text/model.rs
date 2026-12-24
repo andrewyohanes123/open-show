@@ -215,6 +215,29 @@ impl Document {
         caret
     }
 
+    /// Removes everything after a position and returns it. A break between two
+    /// lines leaves no empty line on either side.
+    pub fn split_off(&mut self, at: Position) -> Self {
+        let line = &self.paragraphs[at.paragraph];
+        let (text, style) = (line.text[at.offset..].to_owned(), line.style.clone());
+        let (head, tail) =
+            (line.slice_spans(0..at.offset), line.slice_spans(at.offset..line.text.len()));
+        let mut rest = self.paragraphs.split_off(at.paragraph + 1);
+        if !text.is_empty() || rest.is_empty() {
+            let mut first = Paragraph { text, style, spans: Vec::new() };
+            first.set_spans(tail);
+            rest.insert(0, first);
+        }
+        if at.offset == 0 && at.paragraph > 0 {
+            self.paragraphs.pop();
+        } else {
+            let line = &mut self.paragraphs[at.paragraph];
+            line.text.truncate(at.offset);
+            line.set_spans(head);
+        }
+        Self { paragraphs: rest }
+    }
+
     pub fn update_spans(&mut self, range: Range<Position>, change: impl Fn(&mut SpanStyle)) {
         let (first, last) = (range.start.paragraph, range.end.paragraph);
         let paragraphs = self.paragraphs.iter_mut().enumerate();
@@ -249,6 +272,22 @@ mod tests {
 
     fn at(paragraph: usize, offset: usize) -> Position {
         Position { paragraph, offset }
+    }
+
+    #[test]
+    fn a_document_splits_between_and_within_lines() {
+        let text = "one\ntwo words\nthree";
+        let split = |paragraph, offset| {
+            let mut head = Document::from_plain(text);
+            let tail = head.split_off(at(paragraph, offset));
+            (head.to_plain(), tail.to_plain())
+        };
+        let parts = |head: &str, tail: &str| (head.to_owned(), tail.to_owned());
+        assert_eq!(split(1, 4), parts("one\ntwo ", "words\nthree"));
+        assert_eq!(split(0, 3), parts("one", "two words\nthree"));
+        assert_eq!(split(1, 0), parts("one", "two words\nthree"));
+        assert_eq!(split(0, 0), parts("", text));
+        assert_eq!(split(2, 5), parts(text, ""));
     }
 
     #[test]

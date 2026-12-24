@@ -2,12 +2,13 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use anyhow::Result;
-use gpui_kit::{
-    component::{Theme, ThemeMode},
-    prelude::*,
-    *,
+use gpui_kit::{component::TitleBar, prelude::*, *};
+use openshow::{
+    app::AppState,
+    db::Database,
+    text::editor,
+    ui::{commands, palette, shell::Shell},
 };
-use openshow::{app::AppState, db::Database, text::editor, ui::shell::Shell};
 
 static PRESET: &[u8] = include_bytes!("../assets/preset.db");
 
@@ -16,7 +17,11 @@ fn main() -> Result<()> {
     gpui_kit::application().with_assets(gpui_kit::assets::AllAssets).run(move |cx| {
         gpui_kit::init(cx);
         editor::init(cx);
-        Theme::change(ThemeMode::Dark, None, cx);
+        palette::init(cx);
+        // Damaged settings fall back to the defaults here, too.
+        let appearance = db.setting("appearance").ok().flatten().unwrap_or_default();
+        palette::apply(appearance, cx.window_appearance(), cx);
+        commands::init(db.setting("shortcuts").ok().flatten().unwrap_or_default(), cx);
         let mut state = AppState::new(db);
         if let Err(error) = state.load_settings() {
             // Damaged settings must not keep a service from starting.
@@ -33,7 +38,9 @@ fn main() -> Result<()> {
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             app_id: Some("openshow".into()),
-            ..WindowOptions::default()
+            // Desktops that draw no frame of their own, such as GNOME, get ours.
+            window_decorations: Some(WindowDecorations::Client),
+            ..TitleBar::window_options()
         };
         gpui_kit::open_window(options, cx, move |window, cx| {
             window.set_window_title("OpenShow");

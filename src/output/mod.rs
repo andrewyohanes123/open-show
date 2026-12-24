@@ -3,7 +3,7 @@
 use crate::{
     app::{AppState, Role, Screen},
     slide::{Moment, Slide, Theme, playing, slide_at, slide_view},
-    ui::palette::PALETTE,
+    ui::commands::{Command, Run, Scope},
 };
 use gpui_kit::{prelude::*, *};
 use std::{
@@ -13,6 +13,16 @@ use std::{
 };
 
 const FADE: Duration = Duration::from_millis(350);
+
+/// Colours on the screens, whatever the operator's own windows look like.
+mod ink {
+    pub const BASE: u32 = 0x171519;
+    pub const TEXT: u32 = 0xf1ecf0;
+    pub const MUTED: u32 = 0x9d94a3;
+    pub const LINE: u32 = 0x38333d;
+    pub const LABEL: u32 = 0x3fb8a4;
+    pub const ALERT: u32 = 0xf0705a;
+}
 
 #[derive(Clone, PartialEq)]
 enum Picture {
@@ -32,9 +42,14 @@ pub struct OutputView {
     opened: Instant,
     /// Redraws for new video frames of the players in use.
     frames: Vec<(EntityId, Subscription)>,
+    focus: FocusHandle,
+    run: Runner,
     _observer: Subscription,
     _clock: Task<()>,
 }
+
+/// Passes a command on to the operator's window.
+pub type Runner = Rc<dyn Fn(Command, &mut App)>;
 
 fn picture(state: &AppState, display: &str) -> Picture {
     match (state.screen, &state.live) {
@@ -50,7 +65,8 @@ fn picture(state: &AppState, display: &str) -> Picture {
     }
 }
 
-fn logo(path: &Option<PathBuf>) -> AnyElement {
+/// The logo as large as its place allows; `size` is that of the built-in one.
+pub fn logo(path: &Option<PathBuf>, size: Pixels) -> AnyElement {
     let area = div().size_full().flex().items_center().justify_center();
     match path {
         Some(path) => area
@@ -58,9 +74,9 @@ fn logo(path: &Option<PathBuf>) -> AnyElement {
             .child(img(path.clone()).size_full().object_fit(ObjectFit::Contain))
             .into_any_element(),
         None => area
-            .bg(rgb(PALETTE.base))
-            .text_color(rgb(PALETTE.text))
-            .text_size(px(96.0))
+            .bg(rgb(ink::BASE))
+            .text_color(rgb(ink::TEXT))
+            .text_size(size)
             .child("OpenShow")
             .into_any_element(),
     }
@@ -105,7 +121,7 @@ fn nursery(number: String, unit: Unit) -> Div {
         .px(unit.of(24.0))
         .py(unit.of(8.0))
         .rounded(unit.of(12.0))
-        .bg(rgb(PALETTE.live))
+        .bg(rgb(ink::ALERT))
         .text_color(white())
         .text_size(unit.of(48.0))
         .line_height(relative(1.1))
@@ -113,7 +129,12 @@ fn nursery(number: String, unit: Unit) -> Div {
 }
 
 impl OutputView {
-    pub fn new(state: Entity<AppState>, display: String, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        state: Entity<AppState>,
+        display: String,
+        run: Runner,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let current = picture(state.read(cx), &display);
         let observer = cx.observe(&state, |this: &mut Self, state, cx| {
             let next = picture(state.read(cx), &this.display);
@@ -145,6 +166,8 @@ impl OutputView {
             generation: 0,
             opened: Instant::now(),
             frames: Vec::new(),
+            focus: cx.focus_handle(),
+            run,
             _observer: observer,
             _clock: clock,
         };
@@ -170,7 +193,7 @@ impl OutputView {
     fn paint(&self, picture: &Picture, cx: &App) -> AnyElement {
         let content = match picture {
             Picture::Black => return div().size_full().bg(black()).into_any_element(),
-            Picture::Logo(path) => return logo(path),
+            Picture::Logo(path) => return logo(path, px(96.0)),
             Picture::Slide(content) => content,
         };
         let state = self.state.read(cx);
@@ -209,7 +232,7 @@ impl OutputView {
             Screen::Black => Some("Screen black"),
             Screen::Logo => Some("Showing logo"),
         };
-        let muted = rgb(PALETTE.muted);
+        let muted = rgb(ink::MUTED);
         div()
             .size_full()
             .flex()
@@ -225,10 +248,10 @@ impl OutputView {
                     .gap(unit.of(16.0))
                     .px(unit.of(24.0))
                     .h(unit.of(76.0))
-                    .child(div().text_color(rgb(PALETTE.accent)).child(label))
+                    .child(div().text_color(rgb(ink::LABEL)).child(label))
                     .child(div().flex_1().min_w_0().truncate().text_color(muted)
                         .child(cue.map(|cue| cue.item.title.clone()).unwrap_or_default()))
-                    .children(hidden.map(|text| div().text_color(rgb(PALETTE.live)).child(text)))
+                    .children(hidden.map(|text| div().text_color(rgb(ink::ALERT)).child(text)))
                     .children(state.nursery.clone().map(|number| nursery(number, unit)))
                     .child(jiff::Zoned::now().strftime("%H:%M:%S").to_string()),
             )
@@ -240,11 +263,21 @@ impl OutputView {
                     .flex()
                     .items_center()
                     .border_t_1()
-                    .border_color(rgb(PALETTE.line))
+                    .border_color(rgb(ink::LINE))
                     .child(div().w(unit.of(320.0)).flex_none().px(unit.of(24.0)).text_color(muted).child(next_label))
                     .child(div().h_full().flex_1().min_w_0()
-                        .child(slide_view(next, look(PALETTE.muted, 84.0)))),
+                        .child(slide_view(next, look(ink::MUTED, 84.0)))),
             )
+            .children(state.stage_message.clone().map(|message| {
+                div()
+                    .flex_none()
+                    .px(unit.of(24.0))
+                    .py(unit.of(12.0))
+                    .bg(rgb(ink::LABEL))
+                    .text_color(rgb(ink::BASE))
+                    .text_size(unit.of(44.0))
+                    .child(message)
+            }))
             .children(state.message.clone().map(|message| ticker(message, unit)))
             .into_any_element()
     }
@@ -278,11 +311,14 @@ impl Render for OutputView {
                     .into_any_element(),
             ]
         };
-        let state = self.state.read(cx);
+        let (state, run) = (self.state.read(cx), self.run.clone());
         div()
             .relative()
             .size_full()
             .bg(black())
+            .key_context(Scope::MAIN)
+            .track_focus(&self.focus)
+            .on_action(move |command: &Run, _, cx| run(command.0, cx))
             .children(pictures)
             // The stage display makes room for alerts, so no words get covered.
             .when(!stage, |this| {
@@ -320,21 +356,45 @@ fn socket_named(id: uuid::Uuid, names: impl Iterator<Item = String>) -> Option<S
 
 type Opening = Task<Result<WindowHandle<OutputView>>>;
 
-/// Opens an output full screen on `display`, or in a window when the operator
-/// is working on that display.
+/// How an output uses its display.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Place {
+    Screen,
+    /// In a window, as the operator is working on this display.
+    Window,
+    /// In front of the operator's window, taking the keyboard.
+    Swapped,
+}
+
+/// What an output window shows and whom it obeys.
+#[derive(Clone)]
+struct Source {
+    state: Entity<AppState>,
+    display: String,
+    run: Runner,
+}
+
 pub fn open(
     state: Entity<AppState>,
     display: &Rc<dyn PlatformDisplay>,
-    windowed: bool,
+    place: Place,
+    run: Runner,
     cx: &mut App,
 ) -> Opening {
-    let key = display_key(display);
-    if windowed {
-        let bounds = Bounds::centered(None, size(px(960.0), px(540.0)), cx);
-        return open_with(WindowBounds::Windowed(bounds), None, WindowKind::Normal, state, key, cx);
-    }
+    let source = Source { state, display: display_key(display), run };
     let (id, bounds) = (Some(display.id()), display.bounds());
     let fullscreen = WindowBounds::Fullscreen(bounds);
+    match place {
+        Place::Screen => {}
+        Place::Window => {
+            let bounds = Bounds::centered(None, size(px(960.0), px(540.0)), cx);
+            let bounds = WindowBounds::Windowed(bounds);
+            return open_with(bounds, None, WindowKind::Normal, false, source, cx);
+        }
+        Place::Swapped => {
+            return open_with(fullscreen, id, WindowKind::Normal, true, source, cx);
+        }
+    }
 
     // Under Wayland the compositor decides where a fullscreen window goes,
     // which could cover the operator. A layer surface names its display.
@@ -352,24 +412,24 @@ pub fn open(
         });
         let surface = Bounds::new(Point::default(), bounds.size);
         let opening =
-            open_with(WindowBounds::Windowed(surface), id, kind, state.clone(), key.clone(), cx);
+            open_with(WindowBounds::Windowed(surface), id, kind, false, source.clone(), cx);
         return cx.spawn(async move |cx| match opening.await {
             Ok(opened) => Ok(opened),
             // Not every compositor offers layer surfaces.
             Err(_) => {
-                cx.update(|cx| open_with(fullscreen, id, WindowKind::Normal, state, key, cx)).await
+                cx.update(|cx| open_with(fullscreen, id, WindowKind::Normal, false, source, cx)).await
             }
         });
     }
-    open_with(fullscreen, id, WindowKind::Normal, state, key, cx)
+    open_with(fullscreen, id, WindowKind::Normal, false, source, cx)
 }
 
 fn open_with(
     bounds: WindowBounds,
     display_id: Option<DisplayId>,
     kind: WindowKind,
-    state: Entity<AppState>,
-    display: String,
+    focus: bool,
+    source: Source,
     cx: &mut App,
 ) -> Opening {
     let options = WindowOptions {
@@ -377,12 +437,17 @@ fn open_with(
         display_id,
         kind,
         titlebar: None,
-        focus: false,
+        focus,
         app_id: Some("openshow-output".into()),
         ..WindowOptions::default()
     };
     // Not the kit's `open_window`: its root view draws a frame and a shadow.
-    cx.open_window(options, move |_, cx| cx.new(|cx| OutputView::new(state, display, cx)))
+    cx.open_window(options, move |window, cx| {
+        let Source { state, display, run } = source;
+        let view = cx.new(|cx| OutputView::new(state, display, run, cx));
+        window.focus(&view.read(cx).focus.clone(), cx);
+        view
+    })
 }
 
 #[cfg(test)]

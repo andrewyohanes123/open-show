@@ -2,8 +2,9 @@
 //! editable slide.
 
 use super::{
+    commands::{Command, Run, Scope},
     font_picker::{FontEvent, Fonts, font_picker, fonts},
-    palette::PALETTE,
+    palette::palette,
     widgets::*,
 };
 use crate::{
@@ -56,6 +57,9 @@ pub struct SongEditor {
 
 impl EventEmitter<SongEditorEvent> for SongEditor {}
 
+/// Ends the name of a verse that goes on from the slide before.
+const CONTINUED: &str = " (cont.)";
+
 const COLORS: [u32; 6] = [0xffffff, 0xffe08a, 0xffb199, 0x9be7d8, 0xa9c8ff, 0x1c1a1f];
 
 impl SongEditor {
@@ -87,9 +91,22 @@ impl SongEditor {
         let label = input("Section name", &song.sections[0].label);
         let font = fonts(&theme.family, window, cx);
         let subscriptions = vec![
-            cx.subscribe(&editor, |this, editor, _: &EditorEvent, cx| {
-                this.song.sections[this.section].document = editor.read(cx).document().clone();
-                cx.notify();
+            cx.subscribe_in(&editor, window, |this, editor, event: &EditorEvent, window, cx| {
+                match event {
+                    EditorEvent::Changed => this.keep_document(cx),
+                    EditorEvent::Split => {
+                        let rest = editor.update(cx, |editor, cx| editor.split_off(cx));
+                        this.keep_document(cx);
+                        let label = this.free_label(rest.to_plain().trim().is_empty());
+                        this.insert_section(Section { label, document: rest }, window, cx);
+                    }
+                    EditorEvent::NameSlide => {
+                        let (label, rest) = editor.update(cx, |editor, cx| editor.take_line(cx));
+                        this.keep_document(cx);
+                        let label = if label.is_empty() { this.free_label(true) } else { label };
+                        this.insert_section(Section { label, document: rest }, window, cx);
+                    }
+                }
             }),
             cx.subscribe(&label, |this, label, event: &InputEvent, cx| {
                 if matches!(event, InputEvent::Change) {
@@ -141,15 +158,36 @@ impl SongEditor {
         cx.notify();
     }
 
-    fn add_section(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn keep_document(&mut self, cx: &mut Context<Self>) {
+        self.song.sections[self.section].document = self.editor.read(cx).document().clone();
+        cx.notify();
+    }
+
+    /// A name for a new section. The second half of a verse stays that verse.
+    fn free_label(&self, empty: bool) -> String {
+        let current = &self.song.sections[self.section].label;
+        if !self.deck && !empty && !current.is_empty() {
+            return match current.strip_suffix(CONTINUED) {
+                Some(_) => current.clone(),
+                None => format!("{current}{CONTINUED}"),
+            };
+        }
         let name = if self.deck { "Slide" } else { "Verse" };
-        let named = self.song.sections.iter().filter(|s| s.label.starts_with(name)).count();
-        let label = format!("{name} {}", named + 1);
+        let taken = |label: &String| self.song.sections.iter().any(|s| s.label == *label);
+        (1..).map(|number| format!("{name} {number}")).find(|label| !taken(label)).unwrap()
+    }
+
+    fn insert_section(&mut self, section: Section, window: &mut Window, cx: &mut Context<Self>) {
+        self.song.sections.insert(self.section + 1, section);
+        self.open_section(self.section + 1, window, cx);
+    }
+
+    fn add_section(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // New sections start with the look of the one being edited.
         let mut document = Document::default();
         document.paragraphs[0].style = self.editor.read(cx).paragraph_style();
-        self.song.sections.insert(self.section + 1, Section { label, document });
-        self.open_section(self.section + 1, window, cx);
+        let label = self.free_label(true);
+        self.insert_section(Section { label, document }, window, cx);
     }
 
     fn remove_section(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -229,12 +267,18 @@ impl SongEditor {
         cx.emit(SongEditorEvent::Save(Box::new(self.song.clone()), self.target));
     }
 
+    fn run(&mut self, command: Command, _: &mut Window, cx: &mut Context<Self>) {
+        if command == Command::SaveEdit {
+            self.save(cx);
+        }
+    }
+
     fn toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let editor = self.editor.read(cx);
         let (style, align) = (editor.current_style(), editor.paragraph_style().align);
         let size = style.size.unwrap_or(editor.defaults.size);
         let bold = style.bold.unwrap_or(editor.defaults.bold);
-        let divider = || div().w_px().h_5().mx_1().bg(rgb(PALETTE.line));
+        let divider = || div().w_px().h_5().mx_1().bg(rgb(palette().line));
         let aligned = |id: &'static str, glyph, tip, value: Align| {
             let editor = self.editor.clone();
             icon_button(id, glyph, tip, align == value)
@@ -286,7 +330,7 @@ impl SongEditor {
                     .cursor_pointer()
                     .bg(rgb(color))
                     .border_2()
-                    .border_color(rgb(if current { PALETTE.accent } else { PALETTE.line }))
+                    .border_color(rgb(if current { palette().accent } else { palette().line }))
                     .on_click(move |_, _, cx| {
                         editor.update(cx, |e, cx| e.update_style(cx, |s| s.color = Some(color)))
                     })
@@ -316,7 +360,7 @@ impl SongEditor {
             .gap_2()
             .h_11()
             .px_3()
-            .bg(rgb(PALETTE.panel))
+            .bg(rgb(palette().panel))
             .child(font_picker(&self.font))
             .child(formatting)
     }
@@ -330,7 +374,7 @@ impl SongEditor {
             .items_center()
             .p_6()
             .gap_2()
-            .child(div().text_sm().text_color(rgb(PALETTE.muted)).child(
+            .child(div().text_sm().text_color(rgb(palette().muted)).child(
                 "Start a section with its name, such as [Verse 1] or Chorus. \
                  An empty line also starts a new one.",
             ))
@@ -369,7 +413,7 @@ impl Render for SongEditor {
                             .flex_col()
                             .gap_3()
                             .overflow_y_scroll()
-                            .bg(rgb(PALETTE.panel))
+                            .bg(rgb(palette().panel))
                             .children(self.song.sections.iter().enumerate().map(|(index, section)| {
                                 let slide = Slide {
                                     label: String::new(),
@@ -387,9 +431,9 @@ impl Render for SongEditor {
                                             .h(px(110.0))
                                             .border_2()
                                             .border_color(rgb(if current {
-                                                PALETTE.accent
+                                                palette().accent
                                             } else {
-                                                PALETTE.line
+                                                palette().line
                                             }))
                                             .child(slide_view(Some(slide), self.theme.clone())),
                                     )
@@ -454,8 +498,12 @@ impl Render for SongEditor {
             .size_full()
             .flex()
             .flex_col()
-            .bg(rgb(PALETTE.base))
-            .text_color(rgb(PALETTE.text))
+            .key_context(Scope::EDITOR)
+            .on_action(cx.listener(|this, command: &Run, window, cx| {
+                this.run(command.0, window, cx)
+            }))
+            .bg(rgb(palette().base))
+            .text_color(rgb(palette().text))
             .child(
                 div()
                     .flex()
@@ -464,7 +512,7 @@ impl Render for SongEditor {
                     .gap_2()
                     .p_3()
                     .border_b_1()
-                    .border_color(rgb(PALETTE.line))
+                    .border_color(rgb(palette().line))
                     .child(button("slides", Some("presentation"), "Slides", self.words.is_none())
                         .on_click(cx.listener(|this, _, window, cx| this.open_slides(window, cx))))
                     .child(button("words", Some("file-text"), "Words", self.words.is_some())
@@ -472,7 +520,7 @@ impl Render for SongEditor {
                     .children(self.fields.iter().take(if self.deck { 1 } else { 4 }).map(
                         |field| div().flex_1().child(Input::new(field)),
                     ))
-                    .child(div().text_xs().text_color(rgb(PALETTE.muted)).child(scope))
+                    .child(div().text_xs().text_color(rgb(palette().muted)).child(scope))
                     .child(
                         button("cancel", None, "Cancel", false)
                             .on_click(cx.listener(|_, _, _, cx| cx.emit(SongEditorEvent::Cancel))),

@@ -204,7 +204,7 @@ fn triangle(tip: Point<Pixels>, down: bool, color: Hsla, window: &mut Window) {
 
 impl Render for Ruler {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let palette = crate::ui::palette::PALETTE;
+        let palette = crate::ui::palette::palette();
         let editor = self.editor.read(cx);
         let (zoom, width, unit) = (editor.zoom(), editor.text_width(), self.unit);
         let style = editor.paragraph_style();
