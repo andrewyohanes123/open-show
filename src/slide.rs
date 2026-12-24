@@ -2,13 +2,19 @@
 
 use crate::media::{Media, MediaKind};
 use crate::motion::Motion;
+use crate::object::{Content, Frame, Object};
 use crate::text::{
-    model::{Document, Paragraph, Position},
-    paint::{Placement, SLIDE_HEIGHT, SLIDE_WIDTH, TextDefaults, layout_to_fit, paint_layout},
+    model::{Document, Paragraph, Position, Vertical},
+    paint::{
+        Placement, SLIDE_HEIGHT, SLIDE_WIDTH, TextArea, TextDefaults, layout_text, paint_layout,
+    },
 };
 use gpui_kit::{prelude::*, *};
 use serde::{Deserialize, Serialize};
-use std::{path::Path, sync::Arc};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Theme {
@@ -83,9 +89,119 @@ pub struct Slide {
     /// Seconds to count down from once the slide is live.
     #[serde(default)]
     pub countdown: Option<u32>,
+    /// From back to front.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub objects: Vec<Object>,
+    /// How many of the objects lie behind the slide's own words.
+    #[serde(default)]
+    pub behind: usize,
+    /// Where the words go instead of the place the theme gives them.
+    #[serde(default)]
+    pub area: Option<Frame>,
+}
+
+/// Something on a slide that can be edited by itself.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Element {
+    /// The slide's own text.
+    Words,
+    /// Index into [`Slide::objects`].
+    Object(usize),
 }
 
 impl Slide {
+    /// Everything on the slide, from back to front.
+    pub fn elements(&self) -> impl DoubleEndedIterator<Item = Element> + use<> {
+        let (behind, count) = (self.behind.min(self.objects.len()), self.objects.len());
+        (0..=count).map(move |index| match index.cmp(&behind) {
+            std::cmp::Ordering::Less => Element::Object(index),
+            std::cmp::Ordering::Equal => Element::Words,
+            std::cmp::Ordering::Greater => Element::Object(index - 1),
+        })
+    }
+
+    /// Where the slide's own words go.
+    pub fn words_area(&self, theme: &Theme) -> Frame {
+        self.area.unwrap_or_else(|| {
+            let reserved = if self.caption.is_empty() { 0.0 } else { 34.0 };
+            Frame {
+                x: theme.margin,
+                y: theme.margin / 2.0,
+                width: SLIDE_WIDTH - 2.0 * theme.margin,
+                height: SLIDE_HEIGHT - theme.margin - reserved - 24.0,
+            }
+        })
+    }
+
+    pub fn frame(&self, element: Element, theme: &Theme) -> Frame {
+        match element {
+            Element::Words => self.words_area(theme),
+            Element::Object(index) => self.objects[index].frame,
+        }
+    }
+
+    pub fn set_frame(&mut self, element: Element, frame: Frame) {
+        match element {
+            Element::Words => self.area = Some(frame),
+            Element::Object(index) => self.objects[index].frame = frame,
+        }
+    }
+
+    /// The text of an element, if it has any.
+    pub fn document(&self, element: Element) -> Option<&Document> {
+        match element {
+            Element::Words => Some(&self.document),
+            Element::Object(index) => self.objects.get(index)?.document(),
+        }
+    }
+
+    pub fn set_document(&mut self, element: Element, new: Document) {
+        match element {
+            Element::Words => self.document = new,
+            Element::Object(index) => {
+                if let Some(Content::Text { document, .. }) =
+                    self.objects.get_mut(index).map(|object| &mut object.content)
+                {
+                    *document = new;
+                }
+            }
+        }
+    }
+
+    /// Puts an object in front of everything else.
+    pub fn add(&mut self, object: Object) -> Element {
+        self.objects.push(object);
+        Element::Object(self.objects.len() - 1)
+    }
+
+    pub fn remove(&mut self, index: usize) -> Object {
+        self.behind -= usize::from(index < self.behind);
+        self.objects.remove(index)
+    }
+
+    /// Moves an element one step to the front or back. Returns what it is
+    /// called from then on.
+    pub fn restack(&mut self, element: Element, forward: bool) -> Element {
+        let count = self.objects.len();
+        match (element, forward) {
+            (Element::Words, true) => self.behind = (self.behind + 1).min(count),
+            (Element::Words, false) => self.behind = self.behind.saturating_sub(1),
+            // Passing the words changes their place, not that of the objects.
+            (Element::Object(index), true) if index + 1 == self.behind => self.behind = index,
+            (Element::Object(index), false) if index == self.behind => self.behind = index + 1,
+            (Element::Object(index), true) if index + 1 < count => {
+                self.objects.swap(index, index + 1);
+                return Element::Object(index + 1);
+            }
+            (Element::Object(index), false) if index > 0 => {
+                self.objects.swap(index, index - 1);
+                return Element::Object(index - 1);
+            }
+            _ => {}
+        }
+        element
+    }
+
     pub fn countdown(seconds: u32) -> Self {
         let mut document = Document::from_plain("");
         document.paragraphs[0] = Paragraph::plain(clock_text(seconds));
@@ -148,27 +264,38 @@ pub struct Moment {
     pub video: Option<Arc<RenderImage>>,
     /// Seconds into a drawn background.
     pub time: f32,
+    /// Left out because an editor shows it.
+    pub without: Option<Element>,
 }
 
 impl Default for Moment {
     fn default() -> Self {
         // A point where every drawn background already has something to show.
-        Self { video: None, time: 8.0 }
+        Self { video: None, time: 8.0, without: None }
     }
 }
 
 pub fn slide_at(slide: Option<Slide>, theme: Theme, moment: Moment) -> impl IntoElement {
-    let Moment { video, time } = moment;
+    let Moment { video, time, without } = moment;
     let own = slide.as_ref().and_then(|slide| slide.media.clone());
     // Backgrounds may be cropped; a picture shown for itself may not.
     let fit = if own.is_some() { ObjectFit::Contain } else { ObjectFit::Cover };
     let covered = own.is_some() || theme.media.is_some();
     let media = own.or_else(|| theme.media.clone());
+    let pictures: Vec<Option<PathBuf>> = slide.iter().flat_map(|slide| &slide.objects)
+        .map(|object| match &object.content {
+            Content::Picture { path } => Some(path.clone()),
+            _ => None,
+        })
+        .collect();
     canvas(
         move |_, window, cx| {
-            video.or_else(|| load(&media.as_ref()?.still()?, window, cx))
+            let background = video.or_else(|| load(&media.as_ref()?.still()?, window, cx));
+            let pictures: Vec<_> =
+                pictures.iter().map(|path| load(path.as_ref()?, window, cx)).collect();
+            (background, pictures)
         },
-        move |bounds, picture, window, cx| {
+        move |bounds, (picture, pictures), window, cx| {
             let (frame, zoom) = frame(bounds);
             let (top, bottom) = theme.background;
             window.paint_quad(fill(
@@ -190,26 +317,32 @@ pub fn slide_at(slide: Option<Slide>, theme: Theme, moment: Moment) -> impl Into
             }
             let Some(slide) = &slide else { return };
             let defaults = theme.text();
-            let reserved = if slide.caption.is_empty() { 0.0 } else { 34.0 };
-            let (width, height) = (
-                SLIDE_WIDTH - 2.0 * theme.margin,
-                SLIDE_HEIGHT - theme.margin - reserved - 24.0,
-            );
-            let (layout, shrink) =
-                layout_to_fit(&slide.document, width, height, &defaults, window);
-            let top = theme.margin / 2.0 + ((height - layout.height) / 2.0).max(0.0);
-            let origin = frame.origin + point(px(theme.margin * zoom), px(top * zoom));
-            let placement = Placement { origin, zoom, shrink, shadow: theme.shadow };
+            let placement =
+                Placement { origin: frame.origin, zoom, shrink: 1.0, shadow: theme.shadow };
             window.with_content_mask(Some(ContentMask { bounds: frame }), |window| {
-                paint_layout(&slide.document, &layout, &defaults, placement, window, cx);
+                for element in slide.elements().filter(|element| Some(*element) != without) {
+                    match element {
+                        Element::Object(index) => {
+                            let picture = pictures[index].clone();
+                            slide.objects[index].paint(picture, &defaults, placement, window, cx);
+                        }
+                        Element::Words => {
+                            let place = slide.words_area(&theme);
+                            paint_text(&slide.document, place, &defaults, placement, window, cx);
+                        }
+                    }
+                }
                 if !slide.caption.is_empty() {
                     let defaults = TextDefaults { size: 18.0, bold: false, ..defaults };
                     let caption = Document::from_plain(&slide.caption);
-                    let (layout, shrink) = layout_to_fit(&caption, width, 24.0, &defaults, window);
-                    let y = SLIDE_HEIGHT - 40.0;
-                    let origin = frame.origin + point(px(theme.margin * zoom), px(y * zoom));
-                    let placement = Placement { origin, zoom, shrink, shadow: false };
-                    paint_layout(&caption, &layout, &defaults, placement, window, cx);
+                    let place = Frame {
+                        x: theme.margin,
+                        y: SLIDE_HEIGHT - 40.0,
+                        width: SLIDE_WIDTH - 2.0 * theme.margin,
+                        height: 24.0,
+                    };
+                    let placement = Placement { shadow: false, ..placement };
+                    paint_text(&caption, place, &defaults, placement, window, cx);
                 }
             });
         },
@@ -217,9 +350,76 @@ pub fn slide_at(slide: Option<Slide>, theme: Theme, moment: Moment) -> impl Into
     .size_full()
 }
 
+/// Paints text in the middle of its place on a slide at `placement`.
+fn paint_text(
+    document: &Document,
+    place: Frame,
+    defaults: &TextDefaults,
+    placement: Placement,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let area = words_in(place);
+    let (layout, shrink) = layout_text(document, area, defaults, window);
+    let offset = point(px(place.x), px(place.y + area.top(&layout))) * placement.zoom;
+    let placement = Placement { origin: placement.origin + offset, shrink, ..placement };
+    paint_layout(document, &layout, defaults, placement, window, cx);
+}
+
+/// How a slide's own words are laid out in their place.
+pub fn words_in(place: Frame) -> TextArea {
+    let Frame { width, height, .. } = place;
+    TextArea { width, height, vertical: Vertical::Middle, keep_lines: true }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::Slide;
+    // Named imports: GPUI's glob would shadow the built-in `#[test]`.
+    use super::{Element, Slide, Theme};
+    use crate::object::{Content, Frame, Object, Shape};
+
+    fn shape(x: f32) -> Object {
+        let content = Content::Shape { shape: Shape::Ellipse, fill: Some(0xff0000), line: None };
+        Object::new(Frame::new(x, 0.0, 10.0, 10.0), content)
+    }
+
+    #[test]
+    fn elements_can_pass_each_other_and_the_words() {
+        let mut slide = Slide::default();
+        let first = slide.add(shape(1.0));
+        slide.add(shape(2.0));
+        let order = |slide: &Slide| {
+            let name = |element| match element {
+                Element::Words => 0.0,
+                Element::Object(index) => slide.objects[index].frame.x,
+            };
+            slide.elements().map(name).collect::<Vec<f32>>()
+        };
+        assert_eq!(order(&slide), [0.0, 1.0, 2.0]);
+        let first = slide.restack(first, false);
+        assert_eq!(order(&slide), [1.0, 0.0, 2.0]);
+        let first = slide.restack(first, false);
+        assert_eq!(order(&slide), [1.0, 0.0, 2.0]);
+        let first = slide.restack(first, true);
+        let first = slide.restack(first, true);
+        assert_eq!((order(&slide), first), (vec![0.0, 2.0, 1.0], Element::Object(1)));
+        slide.restack(Element::Words, true);
+        assert_eq!(order(&slide), [2.0, 0.0, 1.0]);
+        slide.remove(0);
+        assert_eq!(order(&slide), [0.0, 1.0]);
+    }
+
+    #[test]
+    fn slides_from_before_there_were_objects_still_open() {
+        let old = r#"{"label":"Verse 1","document":{"paragraphs":[{"text":"Hi"}]},"caption":""}"#;
+        let slide: Slide = serde_json::from_str(old).unwrap();
+        assert_eq!((slide.document.to_plain().as_str(), slide.objects.len()), ("Hi", 0));
+        assert_eq!(slide.words_area(&Theme::default()), Frame::new(64.0, 32.0, 832.0, 452.0));
+        let mut slide = slide;
+        slide.add(shape(3.0));
+        let text = serde_json::to_string(&slide).unwrap();
+        assert_eq!(serde_json::from_str::<Slide>(&text).unwrap(), slide);
+    }
 
     #[test]
     fn a_countdown_keeps_its_look_as_time_passes() {

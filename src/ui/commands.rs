@@ -146,12 +146,18 @@ commands! {
         ZoomOut Editor "zoom-out" "Zoom out" ["ctrl--"]
         ZoomFit Editor "zoom-fit" "Fit slide to the window" ["ctrl-0"]
         ZoomFull Editor "zoom-full" "Zoom to 100%" ["ctrl-1"]
+        Undo Editor "undo" "Undo" ["ctrl-z"]
+        Redo Editor "redo" "Redo" ["ctrl-y", "ctrl-shift-z"]
+        AddTextBox Editor "add-text-box" "Add a text box" []
+        AddPicture Editor "add-picture" "Add a picture" []
+        AddShape Editor "add-shape" "Add a rectangle" []
+        Duplicate Editor "duplicate" "Duplicate" ["ctrl-d"]
+        BringForward Editor "bring-forward" "Bring forward" ["ctrl-]"]
+        SendBackward Editor "send-backward" "Send backward" ["ctrl-["]
         SplitSlide Text "split-slide" "New slide, or split at the cursor" ["ctrl-enter"]
         Indent Text "indent" "Move line right" ["tab"]
         Outdent Text "outdent" "Move line left, or make it a new slide's name" ["shift-tab"]
         InsertTab Text "insert-tab" "Insert a tab" ["ctrl-tab"]
-        Undo Text "undo" "Undo" ["ctrl-z"]
-        Redo Text "redo" "Redo" ["ctrl-y"]
         Bold Text "bold" "Bold" ["ctrl-b"]
         Italic Text "italic" "Italic" ["ctrl-i"]
         Underline Text "underline" "Underline" ["ctrl-u"]
@@ -163,13 +169,16 @@ commands! {
 }
 
 /// Keys every text field has, listed for reference.
-pub const FIXED: [(&str, &str); 6] = [
+pub const FIXED: [(&str, &str); 9] = [
     ("Copy", "Ctrl+C"),
     ("Cut", "Ctrl+X"),
     ("Paste", "Ctrl+V"),
     ("Select all", "Ctrl+A"),
     ("Go to a slide: its number, then Enter", "0 – 9"),
     ("New line", "Enter"),
+    ("Editor: zoom towards the pointer", "Ctrl + scroll"),
+    ("Editor: move around the slide", "Space + drag"),
+    ("Editor: nudge or delete the selected object", "Arrows, Delete"),
 ];
 
 /// Runs a command of the main window or the editor.
@@ -184,8 +193,6 @@ impl Command {
             Self::Outdent => Box::new(editor::Outdent),
             Self::InsertTab => Box::new(editor::InsertTab),
             Self::SplitSlide => Box::new(editor::SplitSlide),
-            Self::Undo => Box::new(editor::Undo),
-            Self::Redo => Box::new(editor::Redo),
             Self::Bold => Box::new(editor::ToggleBold),
             Self::Italic => Box::new(editor::ToggleItalic),
             Self::Underline => Box::new(editor::ToggleUnderline),

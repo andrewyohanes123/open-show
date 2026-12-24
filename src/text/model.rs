@@ -14,6 +14,16 @@ pub enum Align {
     Justify,
 }
 
+/// Where text sits in a box that is taller than it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Vertical {
+    #[default]
+    Top,
+    Middle,
+    Bottom,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SpanStyle {

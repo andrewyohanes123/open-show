@@ -68,38 +68,44 @@ pub fn layout(document: &Document, width: f32, measure: &mut impl Measure) -> La
 /// How much smaller text may get to spare a line of poetry from wrapping.
 const KEEP_LINES: f32 = 0.82;
 
-/// The largest scale, up to 1, at which the document fits the box. Song lines
-/// that would wrap by a word or two make the text a little smaller instead,
-/// unless someone chose its size.
+/// The largest scale between `low` and `high` at which the layout is good.
+fn largest_scale(low: f32, high: f32, mut good: impl FnMut(f32) -> bool) -> Option<f32> {
+    if good(high) {
+        return Some(high);
+    }
+    let (mut low, mut high, mut found) = (low, high, None);
+    for _ in 0..8 {
+        let middle = (low + high) / 2.0;
+        if good(middle) {
+            (low, found) = (middle, Some(middle));
+        } else {
+            high = middle;
+        }
+    }
+    found
+}
+
+/// The largest scale, up to 1, at which the document fits the box. With
+/// `keep_lines`, song lines that would wrap by a word or two make the text a
+/// little smaller instead, unless someone chose its size.
 pub fn fit_scale(
     document: &Document,
     width: f32,
     height: f32,
-    min_scale: f32,
+    keep_lines: bool,
     mut measure_at: impl FnMut(f32, &Document, f32) -> Layout,
 ) -> f32 {
-    let mut largest = |low: f32, high: f32, fits: &dyn Fn(&Layout) -> bool| {
-        if fits(&measure_at(high, document, width)) {
-            return Some(high);
-        }
-        let (mut low, mut high, mut found) = (low, high, None);
-        for _ in 0..8 {
-            let middle = (low + high) / 2.0;
-            if fits(&measure_at(middle, document, width)) {
-                (low, found) = (middle, Some(middle));
-            } else {
-                high = middle;
-            }
-        }
-        found
-    };
-    let scale = largest(min_scale, 1.0, &|layout| layout.height <= height).unwrap_or(min_scale);
+    /// Smaller than this nobody could read it anyway.
+    const LEAST: f32 = 0.2;
+    let scale = largest_scale(LEAST, 1.0, |scale| measure_at(scale, document, width).height <= height)
+        .unwrap_or(LEAST);
     let lines = document.paragraphs.len();
     let mut spans = document.paragraphs.iter().flat_map(|paragraph| &paragraph.spans);
-    if lines < 2 || spans.any(|span| span.style.size.is_some()) {
+    if !keep_lines || lines < 2 || spans.any(|span| span.style.size.is_some()) {
         return scale;
     }
-    largest(scale * KEEP_LINES, scale, &|layout| layout.lines.len() == lines).unwrap_or(scale)
+    let whole = |scale| measure_at(scale, document, width).lines.len() == lines;
+    largest_scale(scale * KEEP_LINES, scale, whole).unwrap_or(scale)
 }
 
 fn tokenize(paragraph: &Paragraph, measure: &mut impl Measure) -> Vec<Token> {
@@ -416,15 +422,15 @@ mod tests {
     #[test]
     fn song_lines_shrink_a_little_rather_than_wrap() {
         let mut song = doc("aaa bbb ccc\nddd", Align::Center);
-        let scale = fit_scale(&song, 100.0, 500.0, 0.2, scaled);
+        let scale = fit_scale(&song, 100.0, 500.0, true, scaled);
         assert!((0.88..=100.0 / 110.0).contains(&scale), "{scale}");
         // Too long to rescue, a chosen size, and prose all stay as they are.
-        assert_eq!(fit_scale(&song, 70.0, 500.0, 0.2, scaled), 1.0);
+        assert_eq!(fit_scale(&song, 70.0, 500.0, true, scaled), 1.0);
         let prose = doc("aaa bbb ccc", Align::Center);
-        assert_eq!(fit_scale(&prose, 100.0, 500.0, 0.2, scaled), 1.0);
+        assert_eq!(fit_scale(&prose, 100.0, 500.0, true, scaled), 1.0);
         let style = SpanStyle { size: Some(20.0), ..SpanStyle::default() };
         song.paragraphs[0].spans = vec![crate::text::model::Span { len: 11, style }];
-        assert_eq!(fit_scale(&song, 100.0, 500.0, 0.2, scaled), 1.0);
+        assert_eq!(fit_scale(&song, 100.0, 500.0, true, scaled), 1.0);
     }
 
     #[test]
@@ -509,8 +515,8 @@ mod tests {
             out.height *= scale;
             out
         };
-        assert_eq!(fit_scale(&doc, 100.0, 80.0, 0.2, at), 1.0);
-        let scale = fit_scale(&doc, 100.0, 40.0, 0.2, at);
+        assert_eq!(fit_scale(&doc, 100.0, 80.0, true, at), 1.0);
+        let scale = fit_scale(&doc, 100.0, 40.0, true, at);
         assert!(scale <= 0.5 && scale > 0.48, "{scale}");
     }
 }

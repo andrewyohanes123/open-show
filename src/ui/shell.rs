@@ -27,7 +27,7 @@ use crate::{
     },
     media::{self, Media, MediaKind},
     output::{self, OutputView, Place},
-    slide::{Theme, slide_view},
+    slide::{Slide, Theme, slide_view},
 };
 use gpui_kit::{
     component::{
@@ -808,17 +808,17 @@ impl Shell {
     fn edit(
         &mut self,
         song: Song,
+        slides: Option<Vec<Slide>>,
         target: Target,
-        deck: bool,
         theme: Theme,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let editor = cx.new(|cx| SongEditor::new(song, target, deck, theme, window, cx));
+        let editor = cx.new(|cx| SongEditor::new(song, slides, target, theme, window, cx));
         let subscription =
             cx.subscribe_in(&editor, window, |this, _, event: &SongEditorEvent, window, cx| {
-                if let SongEditorEvent::Save(song, target) = event {
-                    this.store(song, *target, cx);
+                if let SongEditorEvent::Save(song, slides, target) = event {
+                    this.store(song, slides, *target, cx);
                 }
                 this.song_editor = None;
                 window.focus(&this.focus, cx);
@@ -828,7 +828,7 @@ impl Shell {
         cx.notify();
     }
 
-    fn store(&mut self, song: &Song, target: Target, cx: &mut Context<Self>) {
+    fn store(&mut self, song: &Song, slides: &[Slide], target: Target, cx: &mut Context<Self>) {
         match target {
             Target::Library => {
                 let saved = self.state.update(cx, |state, _| state.db.save_song(song));
@@ -841,7 +841,9 @@ impl Shell {
                 if let Some(entry) = state.schedule.get_mut(index) {
                     let theme = entry.theme.clone();
                     *entry = match entry.kind {
-                        Kind::Presentation => Item::from_deck(&song.title, &song.sections, &theme),
+                        Kind::Presentation => {
+                            Item::from_deck(&song.title, slides.to_vec(), &theme)
+                        }
                         _ => Item::from_song(song, &theme),
                     };
                     state.select(index);
@@ -851,7 +853,7 @@ impl Shell {
                 let old = self.presentations.iter().find(|(old, _)| Some(*old) == id);
                 let state = self.state.read(cx);
                 let theme = old.map_or(state.current_theme(), |(_, item)| &item.theme);
-                let item = Item::from_deck(&song.title, &song.sections, theme);
+                let item = Item::from_deck(&song.title, slides.to_vec(), theme);
                 let saved = state.db.save_presentation(id, &item);
                 if self.report(saved, cx).is_some() {
                     self.load_media(cx);
@@ -866,7 +868,7 @@ impl Shell {
         let song = self.state.read(cx).db.song(id);
         if let Some(Some(song)) = self.report(song, cx) {
             let theme = self.state.read(cx).current_theme().clone();
-            self.edit(song, Target::Library, false, theme, window, cx);
+            self.edit(song, None, Target::Library, theme, window, cx);
         }
     }
 
@@ -874,28 +876,26 @@ impl Shell {
         let Some((_, item)) = self.presentations.iter().find(|(known, _)| *known == id) else {
             return;
         };
-        let Some(sections) = item.sections() else {
-            self.status = Some("Imported slides are pictures and cannot be edited".into());
-            cx.notify();
-            return;
-        };
-        let (title, theme) = (item.title.clone(), item.theme.clone());
-        let deck = Song { title, sections, ..Song::default() };
-        self.edit(deck, Target::Presentation(Some(id)), true, theme, window, cx);
+        let (item, theme) = (item.clone(), item.theme.clone());
+        let deck = Song { title: item.title, ..Song::default() };
+        let target = Target::Presentation(Some(id));
+        self.edit(deck, Some(item.slides), target, theme, window, cx);
     }
 
     fn edit_entry(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         let state = self.state.read(cx);
         let Some(item) = state.schedule.get(index) else { return };
-        let Some(sections) = item.sections() else { return };
-        let (deck, theme) = (item.kind == Kind::Presentation, item.theme.clone());
-        let details = item.song.and_then(|id| state.db.song(id).ok().flatten()).unwrap_or_default();
-        let song = Song {
-            title: item.title.clone(),
-            sections,
-            ..details
+        let (slides, sections) = match item.kind {
+            Kind::Presentation => (Some(item.slides.clone()), Vec::new()),
+            _ => match item.sections() {
+                Some(sections) => (None, sections),
+                None => return,
+            },
         };
-        self.edit(song, Target::Schedule(index), deck, theme, window, cx);
+        let theme = item.theme.clone();
+        let details = item.song.and_then(|id| state.db.song(id).ok().flatten()).unwrap_or_default();
+        let song = Song { title: item.title.clone(), sections, ..details };
+        self.edit(song, slides, Target::Schedule(index), theme, window, cx);
     }
 
     fn save_schedule(&mut self, cx: &mut Context<Self>) {

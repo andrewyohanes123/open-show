@@ -4,9 +4,9 @@
 use super::{editor::RichEditor, model::ParagraphStyle};
 use gpui_kit::{prelude::*, *};
 
-const HEIGHT: f32 = 30.0;
+pub const HEIGHT: f32 = 30.0;
 /// Room on both sides so markers at the very edge can still be grabbed.
-const GUTTER: f32 = 10.0;
+pub const GUTTER: f32 = 10.0;
 /// Text must keep at least this much room between the indents.
 const MIN_TEXT: f32 = 48.0;
 

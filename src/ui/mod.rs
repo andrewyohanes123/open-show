@@ -7,4 +7,5 @@ pub mod shell;
 pub mod shortcuts;
 pub mod song_editor;
 pub mod theme_editor;
+pub mod viewport;
 pub mod widgets;

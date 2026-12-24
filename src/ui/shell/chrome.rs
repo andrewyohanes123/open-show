@@ -150,7 +150,8 @@ impl Shell {
                 let deck = command == NewPresentation;
                 let target = if deck { Target::Presentation(None) } else { Target::Library };
                 let theme = self.state.read(cx).current_theme().clone();
-                self.edit(Song::default(), target, deck, theme, window, cx);
+                let slides = deck.then(Vec::new);
+                self.edit(Song::default(), slides, target, theme, window, cx);
             }
             ImportSongs => self.import_songs(cx),
             ImportMedia => self.import_files(Import::Media, window, cx),
@@ -164,7 +165,8 @@ impl Shell {
             Shortcuts => self.open_shortcuts(window, cx),
             Quit => window.remove_window(),
             // The editor's own; see `SongEditor` and `RichEditor`.
-            SaveEdit | ZoomIn | ZoomOut | ZoomFit | ZoomFull | SplitSlide | Indent | Outdent
+            SaveEdit | ZoomIn | ZoomOut | ZoomFit | ZoomFull | AddTextBox | AddPicture | AddShape | Duplicate | BringForward
+            | SendBackward | SplitSlide | Indent | Outdent
             | InsertTab | Undo | Redo | Bold | Italic | Underline | AlignLeft | AlignCenter
             | AlignRight | AlignJustify => {}
         }

@@ -127,16 +127,8 @@ impl Item {
         })
     }
 
-    /// A presentation written in OpenShow: every section is one slide.
-    pub fn from_deck(title: &str, sections: &[Section], theme: &Theme) -> Self {
-        let slides = sections
-            .iter()
-            .map(|section| Slide {
-                label: section.label.clone(),
-                document: section.document.clone(),
-                ..Slide::default()
-            })
-            .collect();
+    /// A presentation written or changed in OpenShow.
+    pub fn from_deck(title: &str, slides: Vec<Slide>, theme: &Theme) -> Self {
         let (title, theme) = (title.to_owned(), theme.clone());
         Self { title, kind: Kind::Presentation, slides, theme, song: None, ccli: String::new() }
     }
@@ -153,12 +145,10 @@ impl Item {
         }
     }
 
-    /// The text of this entry for the editor, or `None` when it has no text of
-    /// its own to edit. Slides split from one section are joined again.
+    /// The parts of a song for the editor, or `None` for anything else.
+    /// Slides split from one part are joined again.
     pub fn sections(&self) -> Option<Vec<Section>> {
-        let editable = matches!(self.kind, Kind::Song | Kind::Presentation)
-            && self.slides.iter().all(|slide| slide.media.is_none());
-        if !editable {
+        if self.kind != Kind::Song {
             return None;
         }
         let mut sections: Vec<Section> = Vec::new();

@@ -2,8 +2,8 @@
 
 use super::{
     layout::Layout,
-    model::{Align, Document, Paragraph, ParagraphStyle, Position, SpanStyle},
-    paint::{Placement, SLIDE_WIDTH, TextDefaults, WindowMeasure, layout_to_fit, paint_layout},
+    model::{Align, Document, Paragraph, ParagraphStyle, Position, SpanStyle, Vertical},
+    paint::{Placement, TextArea, TextDefaults, WindowMeasure, layout_text, paint_layout},
 };
 use gpui_kit::{prelude::*, *};
 use std::ops::Range;
@@ -13,8 +13,8 @@ actions!(
     [
         Backspace, Delete, Newline, InsertTab, Left, Right, Up, Down, Home, End, WordLeft,
         WordRight, SelectLeft, SelectRight, SelectUp, SelectDown, SelectHome, SelectEnd,
-        SelectWordLeft, SelectWordRight, SelectAll, Copy, Cut, Paste, Undo, Redo, ToggleBold,
-        ToggleItalic, ToggleUnderline, AlignLeft, AlignCenter, AlignRight, AlignJustify, Indent,
+        SelectWordLeft, SelectWordRight, SelectAll, Copy, Cut, Paste, ToggleBold, ToggleItalic,
+        ToggleUnderline, AlignLeft, AlignCenter, AlignRight, AlignJustify, Indent,
         Outdent, SplitSlide
     ]
 );
@@ -22,7 +22,6 @@ actions!(
 pub const CONTEXT: &str = "RichEditor";
 /// How far one press of Tab moves a line.
 const INDENT: f32 = 48.0;
-const UNDO_LIMIT: usize = 200;
 
 /// Binds the keys every text editor has. The others can be chosen by the
 /// operator, see `ui::commands`.
@@ -52,18 +51,20 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("ctrl-c", Copy, context),
         KeyBinding::new("ctrl-x", Cut, context),
         KeyBinding::new("ctrl-v", Paste, context),
-        KeyBinding::new("ctrl-shift-z", Redo, context),
     ]);
 }
 
-#[derive(Clone)]
-struct Snapshot {
-    document: Document,
-    anchor: Position,
-    head: Position,
+/// The cursor and the other end of the selection.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Caret {
+    pub anchor: Position,
+    pub head: Position,
 }
 
 pub enum EditorEvent {
+    /// A change follows that undo should lead back from. The owner keeps the
+    /// history, because it can change more than this text.
+    Step(Caret),
     Changed,
     /// Everything from the cursor on belongs on a slide of its own.
     Split,
@@ -81,16 +82,15 @@ pub struct RichEditor {
     marked: Option<Range<Position>>,
     /// Style for the next typed text, set by toggling with nothing selected.
     typing_style: Option<SpanStyle>,
-    undo: Vec<Snapshot>,
-    redo: Vec<Snapshot>,
     grouping: bool,
     /// True while consecutive typing should share one undo step.
     typing: bool,
     pub defaults: TextDefaults,
-    margin: f32,
+    /// Matches how the slide shows this text.
+    area: TextArea,
+    pub shadow: bool,
     zoom: f32,
     layout: Layout,
-    /// Keeps song lines whole, as on the slide.
     shrink: f32,
     bounds: Bounds<Pixels>,
     selecting: bool,
@@ -106,7 +106,12 @@ impl Focusable for RichEditor {
 }
 
 impl RichEditor {
-    pub fn new(document: Document, defaults: TextDefaults, margin: f32, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        document: Document,
+        defaults: TextDefaults,
+        area: TextArea,
+        cx: &mut Context<Self>,
+    ) -> Self {
         Self {
             document,
             anchor: Position::default(),
@@ -114,13 +119,12 @@ impl RichEditor {
             goal_x: None,
             marked: None,
             typing_style: None,
-            undo: Vec::new(),
-            redo: Vec::new(),
             grouping: false,
             typing: false,
             defaults,
-            margin,
-            zoom: 0.75,
+            area,
+            shadow: false,
+            zoom: 1.0,
             layout: Layout::default(),
             shrink: 1.0,
             bounds: Bounds::default(),
@@ -133,17 +137,49 @@ impl RichEditor {
         &self.document
     }
 
-    /// Loads another slide, dropping the undo history of the previous one.
+    /// Loads another text, with the cursor at its start.
     pub fn set_document(&mut self, document: Document, cx: &mut Context<Self>) {
         self.document = document;
         self.anchor = Position::default();
         self.head = Position::default();
         self.marked = None;
         self.typing_style = None;
-        self.undo.clear();
-        self.redo.clear();
         self.typing = false;
         cx.notify();
+    }
+
+    /// Whether anything but spaces was written.
+    pub fn is_blank(&self) -> bool {
+        self.document.paragraphs.iter().all(|paragraph| paragraph.text.trim().is_empty())
+    }
+
+    pub fn caret(&self) -> Caret {
+        Caret { anchor: self.anchor, head: self.head }
+    }
+
+    /// Puts the cursor back, as far as the text still reaches.
+    pub fn set_caret(&mut self, caret: Caret, cx: &mut Context<Self>) {
+        let inside = |at: Position| {
+            let text = &self.document.paragraphs.get(at.paragraph)?.text;
+            text.is_char_boundary(at.offset).then_some(at)
+        };
+        let end = self.document.end();
+        self.anchor = inside(caret.anchor).unwrap_or(end);
+        self.head = inside(caret.head).unwrap_or(end);
+        cx.notify();
+    }
+
+    pub fn set_area(&mut self, area: TextArea, cx: &mut Context<Self>) {
+        if self.area != area {
+            self.area = area;
+            cx.notify();
+        }
+    }
+
+    /// Height of the text at the size chosen for it.
+    pub fn natural_height(&self, window: &Window) -> f32 {
+        let area = TextArea { height: f32::INFINITY, ..self.area };
+        layout_text(&self.document, area, &self.defaults, window).0.height
     }
 
     pub fn zoom(&self) -> f32 {
@@ -151,12 +187,14 @@ impl RichEditor {
     }
 
     pub fn set_zoom(&mut self, zoom: f32, cx: &mut Context<Self>) {
-        self.zoom = zoom;
-        cx.notify();
+        if self.zoom != zoom {
+            self.zoom = zoom;
+            cx.notify();
+        }
     }
 
     pub fn text_width(&self) -> f32 {
-        SLIDE_WIDTH - 2.0 * self.margin
+        self.area.width
     }
 
     pub fn paragraph_style(&self) -> ParagraphStyle {
@@ -177,32 +215,21 @@ impl RichEditor {
         self.anchor.min(self.head)..self.anchor.max(self.head)
     }
 
-    fn snapshot(&self) -> Snapshot {
-        Snapshot { document: self.document.clone(), anchor: self.anchor, head: self.head }
-    }
-
-    fn record(&mut self) {
+    fn record(&mut self, cx: &mut Context<Self>) {
         if !self.grouping {
-            self.undo.push(self.snapshot());
-            if self.undo.len() > UNDO_LIMIT {
-                self.undo.remove(0);
-            }
+            cx.emit(EditorEvent::Step(self.caret()));
         }
-        self.redo.clear();
     }
 
     /// Makes everything until [`Self::end_group`] a single undo step.
-    pub fn begin_group(&mut self, _: &mut Context<Self>) {
+    pub fn begin_group(&mut self, cx: &mut Context<Self>) {
         self.typing = false;
-        self.record();
+        self.record(cx);
         self.grouping = true;
     }
 
     pub fn end_group(&mut self, cx: &mut Context<Self>) {
         self.grouping = false;
-        if self.undo.last().is_some_and(|last| last.document == self.document) {
-            self.undo.pop();
-        }
         cx.notify();
     }
 
@@ -214,7 +241,7 @@ impl RichEditor {
     fn insert(&mut self, range: Range<Position>, text: &str, cx: &mut Context<Self>) {
         let single = range.start == range.end && text.chars().count() == 1 && text != "\n";
         if !(single && self.typing) {
-            self.record();
+            self.record(cx);
         }
         self.typing = single;
         let style = self.current_style();
@@ -227,7 +254,7 @@ impl RichEditor {
 
     pub fn update_paragraphs(&mut self, cx: &mut Context<Self>, change: impl Fn(&mut ParagraphStyle)) {
         self.typing = false;
-        self.record();
+        self.record(cx);
         let range = self.selection();
         self.document.update_paragraphs(range.start.paragraph..range.end.paragraph + 1, change);
         self.changed(cx);
@@ -294,7 +321,7 @@ impl RichEditor {
             return;
         }
         self.typing = false;
-        self.record();
+        self.record(cx);
         self.document.update_spans(range, change);
         self.changed(cx);
     }
@@ -419,30 +446,6 @@ impl RichEditor {
         out
     }
 
-    fn restore(&mut self, undo: bool, cx: &mut Context<Self>) {
-        let current = self.snapshot();
-        let (from, to) = match undo {
-            true => (&mut self.undo, &mut self.redo),
-            false => (&mut self.redo, &mut self.undo),
-        };
-        let Some(snapshot) = from.pop() else { return };
-        to.push(current);
-        self.document = snapshot.document;
-        self.anchor = snapshot.anchor;
-        self.head = snapshot.head;
-        self.marked = None;
-        self.typing = false;
-        self.changed(cx);
-    }
-
-    pub fn undo(&mut self, cx: &mut Context<Self>) {
-        self.restore(true, cx);
-    }
-
-    pub fn redo(&mut self, cx: &mut Context<Self>) {
-        self.restore(false, cx);
-    }
-
     fn position_at(&self, point: Point<Pixels>, window: &Window) -> Position {
         let local = point - self.bounds.origin;
         let mut measure = WindowMeasure { window, defaults: &self.defaults, shrink: self.shrink };
@@ -452,6 +455,21 @@ impl RichEditor {
             &self.document,
             &mut measure,
         )
+    }
+
+    /// Starts editing at a point of the window before this text was ever
+    /// painted; `bounds` is where that is going to happen.
+    pub fn press_in(
+        &mut self,
+        bounds: Bounds<Pixels>,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        (self.layout, self.shrink) = layout_text(&self.document, self.area, &self.defaults, window);
+        let top = self.area.top(&self.layout) * self.zoom;
+        self.bounds = Bounds::new(bounds.origin + point(px(0.0), px(top)), bounds.size);
+        self.mouse_down(event, window, cx);
     }
 
     fn mouse_down(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -643,12 +661,10 @@ impl Element for EditorElement {
         cx: &mut App,
     ) -> (LayoutId, (Layout, f32)) {
         let editor = self.0.read(cx);
-        let width = editor.text_width();
-        // Any height will do: long text becomes several slides later.
         let (layout, shrink) =
-            layout_to_fit(&editor.document, width, f32::INFINITY, &editor.defaults, window);
+            layout_text(&editor.document, editor.area, &editor.defaults, window);
         let mut style = Style::default();
-        style.size.width = px(width * editor.zoom).into();
+        style.size.width = px(editor.area.width * editor.zoom).into();
         style.size.height = px(layout.height * editor.zoom).into();
         style.flex_shrink = 0.0;
         (window.request_layout(style, [], cx), (layout, shrink))
@@ -685,8 +701,8 @@ impl Element for EditorElement {
         window.handle_input(&focus, ElementInputHandler::new(bounds, self.0.clone()), cx);
 
         let editor = self.0.read(cx);
-        let (document, defaults, zoom) =
-            (editor.document.clone(), editor.defaults.clone(), editor.zoom);
+        let (document, defaults, zoom, shadow) =
+            (editor.document.clone(), editor.defaults.clone(), editor.zoom, editor.shadow);
         let (range, head, marked) = (editor.selection(), editor.head, editor.marked.clone());
         let accent = rgb(crate::ui::palette::DARK.accent);
         let rect = |x0: f32, x1: f32, y: f32, height: f32| {
@@ -720,7 +736,7 @@ impl Element for EditorElement {
                 window.paint_quad(fill(rect(from, to, y, height), color));
             }
         }
-        let placement = Placement { origin: bounds.origin, zoom, shrink, shadow: false };
+        let placement = Placement { origin: bounds.origin, zoom, shrink, shadow };
         paint_layout(&document, layout, &defaults, placement, window, cx);
         if let Some(marked) = marked {
             for (from, to, y, height) in highlight(&marked, window) {
@@ -755,10 +771,13 @@ impl Render for RichEditor {
             .key_context(CONTEXT)
             .track_focus(&self.focus_handle)
             .size_full()
-            // Centred like the finished slide.
             .flex()
             .flex_col()
-            .justify_center()
+            .map(|this| match self.area.vertical {
+                Vertical::Top => this.justify_start(),
+                Vertical::Middle => this.justify_center(),
+                Vertical::Bottom => this.justify_end(),
+            })
             .cursor(CursorStyle::IBeam)
             .on_mouse_down(MouseButton::Left, cx.listener(Self::mouse_down))
             .on_mouse_move(cx.listener(Self::mouse_move))
@@ -817,8 +836,6 @@ impl Render for RichEditor {
                     this.insert(this.selection(), &text, cx);
                 }
             }))
-            .on_action::<Undo>(cx.listener(|this, _, _, cx| this.undo(cx)))
-            .on_action::<Redo>(cx.listener(|this, _, _, cx| this.redo(cx)))
             .on_action::<ToggleBold>(cx.listener(|this, _, _, cx| {
                 let on = !this.current_style().bold.unwrap_or(this.defaults.bold);
                 this.update_style(cx, |style| style.bold = Some(on))

@@ -207,7 +207,7 @@ impl OutputView {
         }
         // Counted from the epoch of the window, so slides share one movement.
         let time = self.opened.elapsed().as_secs_f32() + Moment::default().time;
-        slide_at(slide, theme, Moment { video, time }).into_any_element()
+        slide_at(slide, theme, Moment { video, time, without: None }).into_any_element()
     }
 
     fn stage(&self, unit: Unit, cx: &App) -> AnyElement {

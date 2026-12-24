@@ -1,28 +1,40 @@
-//! The song editor: section thumbnails, a formatting bar, the ruler and an
-//! editable slide.
+//! The editor for songs and presentations: slide thumbnails, tools, the ruler
+//! and a canvas that zooms.
+
+mod canvas;
+mod toolbar;
 
 use super::{
     commands::{Command, Run, Scope},
-    font_picker::{FontEvent, Fonts, font_picker, fonts},
+    font_picker::{FontEvent, Fonts, fonts},
     palette::palette,
+    viewport::{LEAST, MOST, Viewport},
     widgets::*,
 };
 use crate::{
     db::songs::{Section, Song},
     import::song_file,
-    slide::{Slide, Theme, slide_view},
+    media::{self, MediaKind},
+    object::{Content, Frame, Object, Shape},
+    slide::{Element, Slide, Theme, slide_view, words_in},
     text::{
-        editor::{EditorEvent, RichEditor},
-        model::{Align, Document, SpanStyle},
-        paint::{SLIDE_HEIGHT, SLIDE_WIDTH},
-        ruler::{Ruler, Unit},
+        editor::{Caret, EditorEvent, RichEditor},
+        model::{Align, Document, Vertical},
+        paint::{SLIDE_HEIGHT, SLIDE_WIDTH, TextArea},
+        ruler::Ruler,
     },
 };
+use canvas::Drag;
 use gpui_kit::{
-    component::input::{Input, InputEvent, InputState, Textarea, TextareaState},
+    component::{
+        TitleBar,
+        input::{Input, InputEvent, InputState, Textarea, TextareaState},
+        slider::{SliderEvent, SliderState, ValueMapping},
+    },
     prelude::*,
     *,
 };
+use std::path::PathBuf;
 
 /// What an edit applies to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -34,24 +46,55 @@ pub enum Target {
 }
 
 pub enum SongEditorEvent {
-    Save(Box<Song>, Target),
+    /// The song with its parts, or the slides of a presentation of that name.
+    Save(Box<Song>, Vec<Slide>, Target),
     Cancel,
 }
 
+/// A state undo can return to.
+struct Snapshot {
+    slides: Vec<Slide>,
+    current: usize,
+    selected: Option<Element>,
+    editing: bool,
+    caret: Caret,
+}
+
 pub struct SongEditor {
+    /// Title and credits. The words are in `slides` until it is saved.
     song: Song,
+    /// The parts of a song, or free slides.
+    slides: Vec<Slide>,
     target: Target,
     /// Edits free slides rather than the parts of a song.
     deck: bool,
     theme: Theme,
-    section: usize,
+    current: usize,
+    selected: Option<Element>,
+    /// The selected element's text is in `editor` and takes the keyboard.
+    editing: bool,
     editor: Entity<RichEditor>,
     ruler: Entity<Ruler>,
     fields: [Entity<InputState>; 4],
     label: Entity<InputState>,
     font: Entity<Fonts>,
+    zoom: Entity<SliderState>,
     /// All lyrics as text, while the Words view is open.
     words: Option<Entity<TextareaState>>,
+    view: Viewport,
+    /// Where the canvas is in the window.
+    bounds: Bounds<Pixels>,
+    canvas: FocusHandle,
+    cursor: CursorStyle,
+    drag: Option<Drag>,
+    /// Lines an element is snapped to: across at x, or down at y.
+    guides: (Option<f32>, Option<f32>),
+    /// The space bar is held to move the slide around.
+    panning: bool,
+    copied: Option<Object>,
+    undo: Vec<Snapshot>,
+    redo: Vec<Snapshot>,
+    status: Option<SharedString>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -59,24 +102,35 @@ impl EventEmitter<SongEditorEvent> for SongEditor {}
 
 /// Ends the name of a verse that goes on from the slide before.
 const CONTINUED: &str = " (cont.)";
-
-const COLORS: [u32; 6] = [0xffffff, 0xffe08a, 0xffb199, 0x9be7d8, 0xa9c8ff, 0x1c1a1f];
+const UNDO_LIMIT: usize = 200;
 
 impl SongEditor {
+    /// Edits `slides` of a presentation or, without them, the parts of a song.
     pub fn new(
-        mut song: Song,
+        song: Song,
+        slides: Option<Vec<Slide>>,
         target: Target,
-        deck: bool,
         theme: Theme,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        if song.sections.is_empty() {
+        let deck = slides.is_some();
+        let part = |Section { label, document }: &Section| Slide {
+            label: label.clone(),
+            document: document.clone(),
+            ..Slide::default()
+        };
+        let mut slides = slides.unwrap_or_else(|| song.sections.iter().map(part).collect());
+        if slides.is_empty() {
             let label = if deck { "Slide 1" } else { "Verse 1" };
-            song.sections.push(Section { label: label.into(), document: Document::default() });
+            slides.push(Slide { label: label.into(), ..Slide::default() });
         }
-        let document = song.sections[0].document.clone();
-        let editor = cx.new(|cx| RichEditor::new(document, theme.text(), theme.margin, cx));
+        let area = words_in(slides[0].words_area(&theme));
+        let editor = cx.new(|cx| {
+            let mut editor = RichEditor::new(Document::default(), theme.text(), area, cx);
+            editor.shadow = theme.shadow;
+            editor
+        });
         let ruler = cx.new(|cx| Ruler::new(editor.clone(), cx));
         let mut input = |placeholder: &'static str, value: &str| {
             let value = value.to_owned();
@@ -88,29 +142,20 @@ impl SongEditor {
             input("Copyright", &song.copyright),
             input("CCLI number", &song.ccli),
         ];
-        let label = input("Section name", &song.sections[0].label);
+        let label = input(if deck { "Slide name" } else { "Section name" }, "");
         let font = fonts(&theme.family, window, cx);
+        let zoom = cx.new(|_| {
+            SliderState::new()
+                .max(MOST * 100.0)
+                .min(LEAST * 100.0)
+                .mapping(ValueMapping::Logarithmic)
+                .default_value(100.0)
+        });
         let subscriptions = vec![
-            cx.subscribe_in(&editor, window, |this, editor, event: &EditorEvent, window, cx| {
-                match event {
-                    EditorEvent::Changed => this.keep_document(cx),
-                    EditorEvent::Split => {
-                        let rest = editor.update(cx, |editor, cx| editor.split_off(cx));
-                        this.keep_document(cx);
-                        let label = this.free_label(rest.to_plain().trim().is_empty());
-                        this.insert_section(Section { label, document: rest }, window, cx);
-                    }
-                    EditorEvent::NameSlide => {
-                        let (label, rest) = editor.update(cx, |editor, cx| editor.take_line(cx));
-                        this.keep_document(cx);
-                        let label = if label.is_empty() { this.free_label(true) } else { label };
-                        this.insert_section(Section { label, document: rest }, window, cx);
-                    }
-                }
-            }),
+            cx.subscribe_in(&editor, window, Self::text_event),
             cx.subscribe(&label, |this, label, event: &InputEvent, cx| {
                 if matches!(event, InputEvent::Change) {
-                    this.song.sections[this.section].label = label.read(cx).value().to_string();
+                    this.slides[this.current].label = label.read(cx).value().to_string();
                     cx.notify();
                 }
             }),
@@ -131,41 +176,234 @@ impl SongEditor {
                 }
                 cx.notify();
             }),
+            cx.subscribe(&zoom, |this, _, event: &SliderEvent, cx| {
+                if let SliderEvent::Change(value) = event {
+                    this.view.zoom_to(value.end() / 100.0);
+                    cx.notify();
+                }
+            }),
         ];
-        window.focus(&editor.focus_handle(cx), cx);
-        Self {
+        let mut this = Self {
             song,
+            slides,
             target,
             deck,
             theme,
-            section: 0,
+            current: 0,
+            selected: None,
+            editing: false,
             editor,
             ruler,
             fields,
             label,
             font,
+            zoom,
             words: None,
+            view: Viewport::default(),
+            bounds: Bounds::default(),
+            canvas: cx.focus_handle(),
+            cursor: CursorStyle::Arrow,
+            drag: None,
+            guides: (None, None),
+            panning: false,
+            copied: None,
+            undo: Vec::new(),
+            redo: Vec::new(),
+            status: None,
             _subscriptions: subscriptions,
+        };
+        this.open_slide(0, window, cx);
+        // A menu gives the keyboard back to the window once it has closed.
+        cx.on_next_frame(window, |this, window, cx| {
+            if this.editing {
+                window.focus(&this.editor.focus_handle(cx), cx);
+            } else {
+                window.focus(&this.canvas, cx);
+            }
+        });
+        this
+    }
+
+    fn slide(&self) -> &Slide {
+        &self.slides[self.current]
+    }
+
+    fn slide_mut(&mut self) -> &mut Slide {
+        &mut self.slides[self.current]
+    }
+
+    fn text_event(
+        &mut self,
+        editor: &Entity<RichEditor>,
+        event: &EditorEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match event {
+            // The slides do not have the change yet, so they are the state to
+            // return to.
+            EditorEvent::Step(caret) => self.remember_at(*caret),
+            EditorEvent::Changed => self.keep_text(window, cx),
+            EditorEvent::Split => {
+                self.remember(cx);
+                let mut rest = Document::default();
+                if self.selected == Some(Element::Words) {
+                    rest = editor.update(cx, |editor, cx| editor.split_off(cx));
+                    self.keep_text(window, cx);
+                }
+                let label = self.free_label(rest.to_plain().trim().is_empty());
+                self.insert_slide(Slide { label, document: rest, ..Slide::default() }, window, cx);
+            }
+            EditorEvent::NameSlide if self.selected == Some(Element::Words) => {
+                self.remember(cx);
+                let (label, rest) = editor.update(cx, |editor, cx| editor.take_line(cx));
+                self.keep_text(window, cx);
+                let label = if label.is_empty() { self.free_label(true) } else { label };
+                self.insert_slide(Slide { label, document: rest, ..Slide::default() }, window, cx);
+            }
+            EditorEvent::NameSlide => {}
         }
     }
 
-    fn open_section(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
-        self.section = index;
-        let section = self.song.sections[index].clone();
-        self.editor.update(cx, |editor, cx| editor.set_document(section.document, cx));
-        self.label.update(cx, |label, cx| label.set_value(section.label, window, cx));
-        window.focus(&self.editor.focus_handle(cx), cx);
+    /// Takes over what was typed.
+    fn keep_text(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let (true, Some(element)) = (self.editing, self.selected) else { return };
+        let editor = self.editor.read(cx);
+        let (document, height) = (editor.document().clone(), editor.natural_height(window));
+        let slide = &mut self.slides[self.current];
+        slide.set_document(element, document);
+        // A text box grows with its text as long as there is room below it.
+        if let Element::Object(index) = element {
+            let frame = &mut slide.objects[index].frame;
+            frame.height = frame.height.max(height.min(SLIDE_HEIGHT - frame.y));
+        }
         cx.notify();
     }
 
-    fn keep_document(&mut self, cx: &mut Context<Self>) {
-        self.song.sections[self.section].document = self.editor.read(cx).document().clone();
+    fn open_slide(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.drop_blank_box();
+        self.current = index;
+        self.selected = None;
+        let slide = self.slide();
+        // An imported slide is a picture, so its words are rarely wanted.
+        let write = slide.media.is_none() && slide.objects.is_empty();
+        let label = slide.label.clone();
+        self.label.update(cx, |field, cx| field.set_value(label, window, cx));
+        self.select(write.then_some(Element::Words), true, window, cx);
+    }
+
+    /// Selects an element, or nothing. With `write` its text is edited.
+    fn select(
+        &mut self,
+        element: Option<Element>,
+        write: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let removed = if element == self.selected { None } else { self.drop_blank_box() };
+        let element = element.map(|element| match (element, removed) {
+            (Element::Object(index), Some(gone)) if index > gone => Element::Object(index - 1),
+            _ => element,
+        });
+        self.selected = element;
+        let document = element.filter(|_| write).and_then(|it| self.slide().document(it)).cloned();
+        self.editing = document.is_some();
+        match document {
+            Some(document) => {
+                self.editor.update(cx, |editor, cx| editor.set_document(document, cx));
+                self.place_editor(window, cx);
+                window.focus(&self.editor.focus_handle(cx), cx);
+            }
+            None => window.focus(&self.canvas, cx),
+        }
+        self.status = None;
         cx.notify();
     }
 
-    /// A name for a new section. The second half of a verse stays that verse.
+    /// Removes the selected text box if nothing was written in it, because
+    /// nobody could find it again. Returns its index.
+    fn drop_blank_box(&mut self) -> Option<usize> {
+        let Some(Element::Object(index)) = self.selected else { return None };
+        let slide = self.slides.get_mut(self.current)?;
+        let blank = slide.objects.get(index)?.document()?.to_plain().trim().is_empty();
+        blank.then(|| {
+            slide.remove(index);
+            index
+        })
+    }
+
+    /// Where an element is on the page. The words of a song may need more room
+    /// than a slide has; they are spread over several slides later.
+    fn frame(&self, element: Element, window: &Window, cx: &App) -> Frame {
+        let mut frame = self.slide().frame(element, &self.theme);
+        if !self.deck && self.editing {
+            frame.height = frame.height.max(self.editor.read(cx).natural_height(window));
+        }
+        frame
+    }
+
+    fn text_area(&self, element: Element, frame: Frame) -> TextArea {
+        match element {
+            Element::Words => words_in(frame),
+            Element::Object(index) => self.slide().objects[index].text_area(),
+        }
+    }
+
+    /// Gives the text editor the size and zoom of the element it stands for.
+    fn place_editor(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let (true, Some(element)) = (self.editing, self.selected) else { return };
+        let area = self.text_area(element, self.frame(element, window, cx));
+        self.editor.update(cx, |editor, cx| {
+            editor.set_area(area, cx);
+            editor.set_zoom(self.view.zoom, cx);
+        });
+    }
+
+    fn snapshot(&self, caret: Caret) -> Snapshot {
+        let (slides, current) = (self.slides.clone(), self.current);
+        Snapshot { slides, current, selected: self.selected, editing: self.editing, caret }
+    }
+
+    fn remember_at(&mut self, caret: Caret) {
+        self.undo.push(self.snapshot(caret));
+        if self.undo.len() > UNDO_LIMIT {
+            self.undo.remove(0);
+        }
+        self.redo.clear();
+    }
+
+    /// Makes the present state one that undo returns to.
+    fn remember(&mut self, cx: &App) {
+        self.remember_at(self.editor.read(cx).caret());
+    }
+
+    fn travel(&mut self, back: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let now = self.snapshot(self.editor.read(cx).caret());
+        let (from, to) = match back {
+            true => (&mut self.undo, &mut self.redo),
+            false => (&mut self.redo, &mut self.undo),
+        };
+        // A press that changed nothing is no step.
+        let goal = loop {
+            match from.pop() {
+                Some(state) if state.slides == now.slides => {}
+                Some(state) => break state,
+                None => return,
+            }
+        };
+        to.push(now);
+        self.slides = goal.slides;
+        self.current = goal.current;
+        self.selected = goal.selected;
+        let label = self.slide().label.clone();
+        self.label.update(cx, |field, cx| field.set_value(label, window, cx));
+        self.select(goal.selected, goal.editing, window, cx);
+        self.editor.update(cx, |editor, cx| editor.set_caret(goal.caret, cx));
+    }
+
+    /// A name for a new slide. The second half of a verse stays that verse.
     fn free_label(&self, empty: bool) -> String {
-        let current = &self.song.sections[self.section].label;
+        let current = &self.slide().label;
         if !self.deck && !empty && !current.is_empty() {
             return match current.strip_suffix(CONTINUED) {
                 Some(_) => current.clone(),
@@ -173,36 +411,168 @@ impl SongEditor {
             };
         }
         let name = if self.deck { "Slide" } else { "Verse" };
-        let taken = |label: &String| self.song.sections.iter().any(|s| s.label == *label);
+        let taken = |label: &String| self.slides.iter().any(|slide| slide.label == *label);
         (1..).map(|number| format!("{name} {number}")).find(|label| !taken(label)).unwrap()
     }
 
-    fn insert_section(&mut self, section: Section, window: &mut Window, cx: &mut Context<Self>) {
-        self.song.sections.insert(self.section + 1, section);
-        self.open_section(self.section + 1, window, cx);
+    fn insert_slide(&mut self, slide: Slide, window: &mut Window, cx: &mut Context<Self>) {
+        self.slides.insert(self.current + 1, slide);
+        self.open_slide(self.current + 1, window, cx);
     }
 
-    fn add_section(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        // New sections start with the look of the one being edited.
+    fn add_slide(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.remember(cx);
+        // New slides start with the look of the one being edited.
         let mut document = Document::default();
-        document.paragraphs[0].style = self.editor.read(cx).paragraph_style();
+        document.paragraphs[0].style = self.slide().document.paragraphs[0].style.clone();
         let label = self.free_label(true);
-        self.insert_section(Section { label, document }, window, cx);
+        self.insert_slide(Slide { label, document, ..Slide::default() }, window, cx);
     }
 
-    fn remove_section(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.song.sections.len() > 1 {
-            self.song.sections.remove(self.section);
-            self.open_section(self.section.min(self.song.sections.len() - 1), window, cx);
+    fn remove_slide(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.slides.len() > 1 {
+            self.remember(cx);
+            self.slides.remove(self.current);
+            self.selected = None;
+            self.open_slide(self.current.min(self.slides.len() - 1), window, cx);
+        }
+    }
+
+    fn move_slide(&mut self, down: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let target = self.current.checked_add_signed(if down { 1 } else { -1 });
+        if let Some(target) = target.filter(|target| *target < self.slides.len()) {
+            self.remember(cx);
+            self.slides.swap(self.current, target);
+            self.open_slide(target, window, cx);
+        }
+    }
+
+    /// Adds an object in front of the others and selects it.
+    fn add_object(&mut self, object: Object, window: &mut Window, cx: &mut Context<Self>) {
+        self.remember(cx);
+        let element = self.slide_mut().add(object);
+        self.select(Some(element), true, window, cx);
+    }
+
+    fn add_text_box(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let mut document = Document::default();
+        document.paragraphs[0].style.align = Align::Left;
+        // Below the words of the slide, which are in its middle.
+        let blank = self.slide().document.to_plain().trim().is_empty();
+        let middle = SLIDE_HEIGHT * if blank { 0.5 } else { 0.78 };
+        let frame = Frame::new(SLIDE_WIDTH / 2.0 - 210.0, middle - 36.0, 420.0, 72.0);
+        let content = Content::Text { document, vertical: Vertical::Top };
+        self.add_object(Object::new(frame, content), window, cx);
+    }
+
+    fn add_shape(&mut self, shape: Shape, window: &mut Window, cx: &mut Context<Self>) {
+        let frame = Frame::new(SLIDE_WIDTH / 2.0 - 120.0, SLIDE_HEIGHT / 2.0 - 80.0, 240.0, 160.0);
+        let content = Content::Shape { shape, fill: Some(0xa9c8ff), line: None };
+        self.add_object(Object::new(frame, content), window, cx);
+    }
+
+    fn add_pictures(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let picked = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: true,
+            prompt: None,
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Ok(Some(paths))) = picked.await else { return };
+            let read = |path: PathBuf| {
+                let media = media::import(&path).ok().filter(|it| it.kind == MediaKind::Image);
+                let size = media.and_then(|it| Some((image::image_dimensions(&it.path).ok()?, it.path)));
+                size.ok_or(path)
+            };
+            let task = cx.background_executor();
+            let pictures = task.spawn(async move { paths.into_iter().map(read).collect::<Vec<_>>() });
+            let pictures = pictures.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                for picture in pictures {
+                    match picture {
+                        Ok(((width, height), path)) => {
+                            // Half the slide: large enough to see, small enough to move.
+                            let room = Frame::new(
+                                SLIDE_WIDTH / 4.0,
+                                SLIDE_HEIGHT / 4.0,
+                                SLIDE_WIDTH / 2.0,
+                                SLIDE_HEIGHT / 2.0,
+                            );
+                            let frame = Frame::centred(width as f32, height as f32, room);
+                            this.add_object(Object::new(frame, Content::Picture { path }), window, cx);
+                        }
+                        Err(path) => {
+                            let name = path.file_name().unwrap_or_default().to_string_lossy();
+                            this.status = Some(format!("{name} is not a picture").into());
+                            cx.notify();
+                        }
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Changes the selected object as one step of undo.
+    fn change_object(&mut self, cx: &mut Context<Self>, change: impl FnOnce(&mut Object)) {
+        if let Some(Element::Object(index)) = self.selected {
+            self.remember(cx);
+            change(&mut self.slide_mut().objects[index]);
+            cx.notify();
+        }
+    }
+
+    fn remove_object(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<Object> {
+        let Some(Element::Object(index)) = self.selected else { return None };
+        self.remember(cx);
+        let object = self.slide_mut().remove(index);
+        self.selected = None;
+        self.select(None, false, window, cx);
+        Some(object)
+    }
+
+    fn duplicate(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match self.selected {
+            Some(Element::Object(index)) => {
+                let object = self.slide().objects[index].clone();
+                self.add_copy(object, window, cx);
+            }
+            _ => {
+                self.remember(cx);
+                let slide = Slide { label: self.free_label(true), ..self.slide().clone() };
+                self.insert_slide(slide, window, cx);
+            }
+        }
+    }
+
+    /// Adds a copy beside the original, so both can be seen.
+    fn add_copy(&mut self, mut object: Object, window: &mut Window, cx: &mut Context<Self>) {
+        if self.slide().objects.iter().any(|other| other.frame == object.frame) {
+            object.frame = object.frame.moved(20.0, 20.0);
+        }
+        self.add_object(object, window, cx);
+        self.select(self.selected, false, window, cx);
+    }
+
+    fn restack(&mut self, forward: bool, cx: &mut Context<Self>) {
+        if let Some(element) = self.selected.filter(|_| self.deck) {
+            self.remember(cx);
+            self.selected = Some(self.slide_mut().restack(element, forward));
+            cx.notify();
         }
     }
 
     fn lyrics(&self) -> String {
-        let sections = self.song.sections.iter();
-        let sections: Vec<String> = sections
-            .map(|section| format!("[{}]\n{}", section.label, section.document.to_plain()))
-            .collect();
-        sections.join("\n\n")
+        let slides = self.slides.iter();
+        let slides: Vec<String> =
+            slides.map(|slide| format!("[{}]\n{}", slide.label, slide.document.to_plain())).collect();
+        slides.join("\n\n")
+    }
+
+    /// Whether the Words view can show everything there is to edit.
+    fn only_words(&self) -> bool {
+        self.slides.iter().all(|slide| slide.media.is_none() && slide.objects.is_empty())
     }
 
     fn open_words(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -228,147 +598,165 @@ impl SongEditor {
         if text.trim_end() == self.lyrics().trim_end() {
             return;
         }
-        let mut old: Vec<Option<Section>> = self.song.sections.drain(..).map(Some).collect();
-        let model = old.first().cloned().flatten().map(|section| section.document);
+        self.remember(cx);
+        let mut old: Vec<Option<Slide>> = self.slides.drain(..).map(Some).collect();
+        let model = old.first().cloned().flatten().map(|slide| slide.document);
         let model = model.unwrap_or_default();
-        self.song.sections = song_file::sections(&text)
+        self.slides = song_file::sections(&text)
             .into_iter()
             .map(|(label, words)| {
-                let same = old.iter_mut().find(|section| {
-                    section.as_ref().is_some_and(|section| section.label == label)
-                });
-                let document = match same.and_then(Option::take) {
-                    Some(section) => section.document.with_words(&words),
-                    None => model.with_words(&words),
-                };
-                Section { label, document }
+                let same =
+                    old.iter_mut().find(|slide| slide.as_ref().is_some_and(|it| it.label == label));
+                match same.and_then(Option::take) {
+                    Some(slide) => Slide { document: slide.document.with_words(&words), ..slide },
+                    None => Slide { label, document: model.with_words(&words), ..Slide::default() },
+                }
             })
             .collect();
-        if self.song.sections.is_empty() {
-            let section = Section { label: "Verse 1".into(), document: Document::default() };
-            self.song.sections.push(section);
+        if self.slides.is_empty() {
+            self.slides.push(Slide { label: "Verse 1".into(), ..Slide::default() });
         }
+        self.current = self.current.min(self.slides.len() - 1);
+        self.selected = None;
     }
 
     fn open_slides(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.words.is_some() {
             self.close_words(cx);
-            self.open_section(self.section.min(self.song.sections.len() - 1), window, cx);
+            self.open_slide(self.current, window, cx);
         }
     }
 
     fn save(&mut self, cx: &mut Context<Self>) {
         self.close_words(cx);
+        self.drop_blank_box();
         let value = |index: usize| self.fields[index].read(cx).value().trim().to_owned();
         let title = value(0);
         let untitled = if self.deck { "Untitled presentation" } else { "Untitled song" };
         self.song.title = if title.is_empty() { untitled.into() } else { title };
         (self.song.author, self.song.copyright, self.song.ccli) = (value(1), value(2), value(3));
-        cx.emit(SongEditorEvent::Save(Box::new(self.song.clone()), self.target));
+        let slides = std::mem::take(&mut self.slides);
+        if !self.deck {
+            let part = |slide: &Slide| Section {
+                label: slide.label.clone(),
+                document: slide.document.clone(),
+            };
+            self.song.sections = slides.iter().map(part).collect();
+        }
+        // The window shows this editor once more before it closes.
+        self.slides = slides.clone();
+        cx.emit(SongEditorEvent::Save(Box::new(self.song.clone()), slides, self.target));
     }
 
-    fn run(&mut self, command: Command, _: &mut Window, cx: &mut Context<Self>) {
-        if command == Command::SaveEdit {
-            self.save(cx);
+    fn run(&mut self, command: Command, window: &mut Window, cx: &mut Context<Self>) {
+        let step = 1.25;
+        match command {
+            Command::SaveEdit => self.save(cx),
+            // The rest needs the slides to be in view.
+            _ if self.words.is_some() => {}
+            Command::ZoomIn => self.set_zoom(self.view.zoom * step, window, cx),
+            Command::ZoomOut => self.set_zoom(self.view.zoom / step, window, cx),
+            Command::ZoomFull => self.set_zoom(1.0, window, cx),
+            Command::ZoomFit => {
+                self.view.fit_page();
+                self.zoomed(window, cx);
+            }
+            Command::Undo => self.travel(true, window, cx),
+            Command::Redo => self.travel(false, window, cx),
+            Command::Duplicate => self.duplicate(window, cx),
+            Command::BringForward => self.restack(true, cx),
+            Command::SendBackward => self.restack(false, cx),
+            Command::AddTextBox if self.deck => self.add_text_box(window, cx),
+            Command::AddPicture if self.deck => self.add_pictures(window, cx),
+            Command::AddShape if self.deck => self.add_shape(Shape::Rectangle, window, cx),
+            _ => {}
         }
     }
 
-    fn toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let editor = self.editor.read(cx);
-        let (style, align) = (editor.current_style(), editor.paragraph_style().align);
-        let size = style.size.unwrap_or(editor.defaults.size);
-        let bold = style.bold.unwrap_or(editor.defaults.bold);
-        let divider = || div().w_px().h_5().mx_1().bg(rgb(palette().line));
-        let aligned = |id: &'static str, glyph, tip, value: Align| {
-            let editor = self.editor.clone();
-            icon_button(id, glyph, tip, align == value)
-                .on_click(move |_, _, cx| editor.update(cx, |e, cx| e.set_align(value, cx)))
+    /// Runs a command when something is clicked.
+    fn runs(
+        command: Command,
+        cx: &Context<Self>,
+    ) -> impl Fn(&ClickEvent, &mut Window, &mut App) + 'static {
+        cx.listener(move |this, _, window, cx| this.run(command, window, cx))
+    }
+
+    fn slide_list(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let tiles = self.slides.iter().enumerate().map(|(index, slide)| {
+            let current = index == self.current;
+            div()
+                .id(("section", index))
+                .flex_none()
+                .cursor_pointer()
+                .child(div().pb_1().text_xs().truncate().child(slide.label.clone()))
+                .child(
+                    div()
+                        .h(px(108.0))
+                        .border_2()
+                        .border_color(rgb(if current { palette().accent } else { palette().line }))
+                        .child(slide_view(Some(slide.clone()), self.theme.clone())),
+                )
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    if index != this.current {
+                        this.open_slide(index, window, cx)
+                    }
+                }))
+        });
+        let (noun, copy) = match self.deck {
+            true => ("Slide", "Duplicate this slide"),
+            false => ("Section", "Duplicate this section"),
         };
-        let styled = |id: &'static str, glyph, tip, on: bool, change: fn(&mut _, bool)| {
-            let editor = self.editor.clone();
-            icon_button(id, glyph, tip, on).on_click(move |_, _, cx| {
-                editor.update(cx, |e, cx| e.update_style(cx, |style| change(style, !on)))
-            })
+        let shift = |id: &'static str, glyph, tip, down: bool| {
+            icon_button(id, glyph, tip, false)
+                .on_click(cx.listener(move |this, _, window, cx| this.move_slide(down, window, cx)))
         };
-        let resize = |id: &'static str, label, delta: f32| {
-            let editor = self.editor.clone();
-            button(id, None, label, false).on_click(move |_, _, cx| {
-                let next = (size + delta).clamp(12.0, 160.0);
-                editor.update(cx, |e, cx| e.update_style(cx, |style| style.size = Some(next)))
-            })
-        };
-        let unit = self.ruler.read(cx).unit;
-        let formatting = div()
-            // Formatting must not take the keyboard away from the editor.
-            .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
-            .flex()
-            .flex_none()
-            .items_center()
-            .gap_1()
-            .child(icon_button("undo", "undo-2", "Undo (Ctrl+Z)", false).on_click(cx.listener(
-                |this, _, _, cx| this.editor.update(cx, |editor, cx| editor.undo(cx)),
-            )))
-            .child(icon_button("redo", "redo-2", "Redo (Ctrl+Y)", false).on_click(cx.listener(
-                |this, _, _, cx| this.editor.update(cx, |editor, cx| editor.redo(cx)),
-            )))
-            .child(divider())
-            .child(styled("bold", "bold", "Bold (Ctrl+B)", bold, |s: &mut SpanStyle, on| s.bold = Some(on)))
-            .child(styled("italic", "italic", "Italic (Ctrl+I)", style.italic, |s, on| s.italic = on))
-            .child(styled("underline", "underline", "Underline (Ctrl+U)", style.underline, |s, on| s.underline = on))
-            .child(divider())
-            .child(resize("smaller", "A−", -2.0))
-            .child(div().w_8().text_center().text_sm().child(format!("{size:.0}")))
-            .child(resize("larger", "A+", 2.0))
-            .child(divider())
-            .children(COLORS.into_iter().enumerate().map(|(index, color)| {
-                let editor = self.editor.clone();
-                let current = style.color == Some(color);
-                div()
-                    .id(("color", index))
-                    .size_5()
-                    .rounded_full()
-                    .cursor_pointer()
-                    .bg(rgb(color))
-                    .border_2()
-                    .border_color(rgb(if current { palette().accent } else { palette().line }))
-                    .on_click(move |_, _, cx| {
-                        editor.update(cx, |e, cx| e.update_style(cx, |s| s.color = Some(color)))
-                    })
-            }))
-            .child(divider())
-            .child(aligned("align-left", "text-align-start", "Align left (Ctrl+L)", Align::Left))
-            .child(aligned("align-center", "text-align-center", "Centre (Ctrl+E)", Align::Center))
-            .child(aligned("align-right", "text-align-end", "Align right (Ctrl+R)", Align::Right))
-            .child(aligned("align-justify", "text-align-justify", "Justify (Ctrl+J)", Align::Justify))
-            .child(divider())
-            .child(button("unit", Some("pencil-ruler"), unit.label(), false).on_click(cx.listener(
-                |this, _, _, cx| {
-                    this.ruler.update(cx, |ruler, cx| {
-                        ruler.unit = match ruler.unit {
-                            Unit::Centimetres => Unit::Inches,
-                            Unit::Inches => Unit::Centimetres,
-                        };
-                        cx.notify();
-                    });
-                    cx.notify();
-                },
-            )));
         div()
+            .size_full()
             .flex()
-            .flex_none()
-            .items_center()
-            .gap_2()
-            .h_11()
-            .px_3()
-            .bg(rgb(palette().panel))
-            .child(font_picker(&self.font))
-            .child(formatting)
+            .flex_col()
+            .child(div().flex_none().p_2().child(Input::new(&self.label)))
+            .child(
+                div()
+                    .id("sections")
+                    .flex_1()
+                    .min_h_0()
+                    .px_3()
+                    .pb_3()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .overflow_y_scroll()
+                    .children(tiles),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .gap_0p5()
+                    .p_1()
+                    .border_t_1()
+                    .border_color(rgb(palette().line))
+                    .child(button("add", Some("plus"), noun, false).on_click(
+                        cx.listener(|this, _, window, cx| this.add_slide(window, cx)),
+                    ))
+                    .child(div().flex_1())
+                    .child(shift("up", "arrow-up", "Move up", false))
+                    .child(shift("down", "arrow-down", "Move down", true))
+                    .child(icon_button("copy-slide", "copy", copy, false).on_click(cx.listener(
+                        |this, _, window, cx| {
+                            this.select(None, false, window, cx);
+                            this.duplicate(window, cx)
+                        },
+                    )))
+                    .child(icon_button("remove", "trash", "Delete", false).on_click(
+                        cx.listener(|this, _, window, cx| this.remove_slide(window, cx)),
+                    )),
+            )
     }
 
     fn words_view(words: &Entity<TextareaState>) -> impl IntoElement {
         div()
-            .flex_1()
-            .min_h_0()
+            .size_full()
             .flex()
             .flex_col()
             .items_center()
@@ -381,6 +769,7 @@ impl SongEditor {
             .child(
                 div()
                     .w(px(760.0))
+                    .max_w_full()
                     .flex_1()
                     .min_h_0()
                     .child(Textarea::new(words).h(relative(1.0))),
@@ -389,110 +778,32 @@ impl SongEditor {
 }
 
 impl Render for SongEditor {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let zoom = self.editor.read(cx).zoom();
-        let (top, bottom) = self.theme.background;
-        let scope = match self.target {
-            Target::Library | Target::Presentation(_) => "Saves to the library",
-            Target::Schedule(_) => "Changes this schedule only",
-        };
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.place_editor(window, cx);
+        let kind = if self.deck { "Presentation" } else { "Song" };
+        let title = self.fields[0].read(cx).value();
+        let title = if title.trim().is_empty() { "Untitled".into() } else { title };
         let body = match &self.words {
-            Some(words) => Self::words_view(words).into_any_element(),
-            None => {
-                div()
-                    .flex()
-                    .flex_1()
-                    .min_h_0()
-                    .child(
-                        div()
-                            .id("sections")
-                            .w(px(220.0))
-                            .flex_none()
-                            .p_3()
-                            .flex()
-                            .flex_col()
-                            .gap_3()
-                            .overflow_y_scroll()
-                            .bg(rgb(palette().panel))
-                            .children(self.song.sections.iter().enumerate().map(|(index, section)| {
-                                let slide = Slide {
-                                    label: String::new(),
-                                    document: section.document.clone(),
-                                    ..Slide::default()
-                                };
-                                let current = index == self.section;
-                                div()
-                                    .id(("section", index))
-                                    .flex_none()
-                                    .cursor_pointer()
-                                    .child(div().pb_1().text_xs().child(section.label.clone()))
-                                    .child(
-                                        div()
-                                            .h(px(110.0))
-                                            .border_2()
-                                            .border_color(rgb(if current {
-                                                palette().accent
-                                            } else {
-                                                palette().line
-                                            }))
-                                            .child(slide_view(Some(slide), self.theme.clone())),
-                                    )
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.open_section(index, window, cx)
-                                    }))
-                            }))
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_none()
-                                    .gap_1()
-                                    .child(button("add", Some("plus"), "Section", false).on_click(
-                                        cx.listener(|this, _, window, cx| this.add_section(window, cx)),
-                                    ))
-                                    .child(icon_button("remove", "trash", "Delete this section", false).on_click(
-                                        cx.listener(|this, _, window, cx| this.remove_section(window, cx)),
-                                    )),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .flex_1()
-                            .min_w_0()
-                            .child(self.toolbar(cx))
-                            .child(
-                                div()
-                                    .id("canvas")
-                                    .flex_1()
-                                    .min_h_0()
-                                    .overflow_scroll()
-                                    .p_6()
-                                    .flex()
-                                    .flex_col()
-                                    .items_center()
-                                    .gap_2()
-                                    .child(div().w(px(240.0)).child(Input::new(&self.label)))
-                                    .child(self.ruler.clone())
-                                    .child(
-                                        div()
-                                            .flex_none()
-                                            .flex()
-                                            .flex_col()
-                                            .justify_center()
-                                            .w(px(SLIDE_WIDTH * zoom))
-                                            .min_h(px(SLIDE_HEIGHT * zoom))
-                                            .px(px(self.theme.margin * zoom))
-                                            .bg(linear_gradient(
-                                                180.0,
-                                                linear_color_stop(rgb(top), 0.0),
-                                                linear_color_stop(rgb(bottom), 1.0),
-                                            ))
-                                            .child(self.editor.clone()),
-                                    ),
-                            ),
-                    ).into_any_element()
+            Some(words) => {
+                div().flex_1().min_w_0().child(card(Self::words_view(words))).into_any_element()
             }
+            None => div()
+                .flex()
+                .flex_1()
+                .min_w_0()
+                .child(div().w(px(232.0)).flex_none().child(card(self.slide_list(cx))))
+                .child(
+                    div().flex_1().min_w_0().child(card(
+                        div()
+                            .size_full()
+                            .flex()
+                            .flex_col()
+                            .child(self.format_bar(cx))
+                            .child(self.canvas(window, cx))
+                            .child(self.zoom_bar(cx)),
+                    )),
+                )
+                .into_any_element(),
         };
         div()
             .size_full()
@@ -502,34 +813,41 @@ impl Render for SongEditor {
             .on_action(cx.listener(|this, command: &Run, window, cx| {
                 this.run(command.0, window, cx)
             }))
+            .on_mouse_move(cx.listener(Self::pointer_moved))
+            .on_mouse_up(MouseButton::Left, cx.listener(Self::released))
+            .on_mouse_up(MouseButton::Middle, cx.listener(Self::released))
             .bg(rgb(palette().base))
             .text_color(rgb(palette().text))
             .child(
-                div()
-                    .flex()
-                    .flex_none()
-                    .items_center()
-                    .gap_2()
-                    .p_3()
-                    .border_b_1()
-                    .border_color(rgb(palette().line))
-                    .child(button("slides", Some("presentation"), "Slides", self.words.is_none())
-                        .on_click(cx.listener(|this, _, window, cx| this.open_slides(window, cx))))
-                    .child(button("words", Some("file-text"), "Words", self.words.is_some())
-                        .on_click(cx.listener(|this, _, window, cx| this.open_words(window, cx))))
-                    .children(self.fields.iter().take(if self.deck { 1 } else { 4 }).map(
-                        |field| div().flex_1().child(Input::new(field)),
-                    ))
-                    .child(div().text_xs().text_color(rgb(palette().muted)).child(scope))
+                TitleBar::new()
                     .child(
-                        button("cancel", None, "Cancel", false)
-                            .on_click(cx.listener(|_, _, _, cx| cx.emit(SongEditorEvent::Cancel))),
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .h_full()
+                            .child(icon("church").text_color(rgb(palette().accent)))
+                            .child(div().text_sm().child(kind)),
                     )
                     .child(
-                        button("save", Some("check"), "Save", true)
-                            .on_click(cx.listener(|this, _, _, cx| this.save(cx))),
-                    ),
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_xs()
+                            .text_color(rgb(palette().muted))
+                            .child(format!("{title} – OpenShow")),
+                    )
+                    .child(div().w(px(80.0)).min_w_0()),
             )
-            .child(body)
+            .child(self.command_bar(window, cx))
+            .child(
+                div().flex().flex_none().gap_2().px_2().pb_2().children(
+                    self.fields
+                        .iter()
+                        .take(if self.deck { 1 } else { 4 })
+                        .map(|field| div().flex_1().min_w_0().child(Input::new(field))),
+                ),
+            )
+            .child(div().flex().flex_1().min_h_0().px(px(5.0)).pb(px(5.0)).child(body))
     }
 }

@@ -2,7 +2,7 @@
 
 use super::{
     layout::{Fragment, Layout, Measure, fit_scale, layout},
-    model::{Document, SpanStyle},
+    model::{Document, SpanStyle, Vertical},
 };
 use gpui_kit::*;
 
@@ -96,15 +96,38 @@ pub fn layout_in_window(
     layout(document, width, &mut WindowMeasure { window, defaults, shrink })
 }
 
-/// Lays the document out at the largest size that fits the box.
-pub fn layout_to_fit(
+/// A place for text, in slide points.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TextArea {
+    pub width: f32,
+    pub height: f32,
+    pub vertical: Vertical,
+    /// Song lines rather shrink a little than wrap.
+    pub keep_lines: bool,
+}
+
+impl TextArea {
+    /// How far below the top of the area its text starts.
+    pub fn top(&self, layout: &Layout) -> f32 {
+        let spare = (self.height - layout.height).max(0.0);
+        match self.vertical {
+            Vertical::Top => 0.0,
+            Vertical::Middle => spare / 2.0,
+            Vertical::Bottom => spare,
+        }
+    }
+}
+
+/// Lays the document out at the largest size that fits the area. Returns the
+/// layout and how much smaller than chosen it is.
+pub fn layout_text(
     document: &Document,
-    width: f32,
-    height: f32,
+    area: TextArea,
     defaults: &TextDefaults,
     window: &Window,
 ) -> (Layout, f32) {
-    let shrink = fit_scale(document, width, height, 0.2, |shrink, document, width| {
+    let TextArea { width, height, keep_lines, .. } = area;
+    let shrink = fit_scale(document, width, height, keep_lines, |shrink, document, width| {
         layout_in_window(document, width, defaults, shrink, window)
     });
     (layout_in_window(document, width, defaults, shrink, window), shrink)

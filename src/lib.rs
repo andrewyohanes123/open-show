@@ -5,6 +5,7 @@ pub mod db;
 pub mod import;
 pub mod media;
 pub mod motion;
+pub mod object;
 pub mod output;
 pub mod slide;
 pub mod text;
