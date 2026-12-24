@@ -1,6 +1,6 @@
 [package]
 name = "openshow"
-version = "0.3.1"
+version = "0.4.0"
 edition = "2024"
 description = "Worship presentation software"
 repository = "https://github.com/andrewyohanes123/open-show"
