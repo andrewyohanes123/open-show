@@ -3,7 +3,7 @@
 use super::{Database, fts_query};
 use crate::import::ImportedVerse;
 use anyhow::Result;
-use rusqlite::{Row, params};
+use rusqlite::{OptionalExtension as _, Row, params};
 
 /// USFM code, English name, Indonesian name, extra abbreviations.
 pub const BOOKS: [(&str, &str, &str, &str); 66] = [
@@ -115,6 +115,40 @@ pub fn parse_reference(input: &str) -> Option<Reference> {
     Some(Reference { book, chapter, verses })
 }
 
+/// The book a file calls by this name. Stricter than what the operator may
+/// type: a name in some other language must not turn into the wrong book.
+pub fn book_from_name(name: &str) -> Option<u8> {
+    let name = name.trim();
+    // "I Samuel" and "1st Samuel" are "1 Samuel".
+    let (first, rest) = name.split_once([' ', '.']).unwrap_or(("", name));
+    let number = match first.to_lowercase().as_str() {
+        "i" | "1st" | "first" => "1",
+        "ii" | "2nd" | "second" => "2",
+        "iii" | "3rd" | "third" => "3",
+        _ => first,
+    };
+    let name = squash(&format!("{number}{rest}"));
+    let name = match name.as_str() {
+        "psalm" => "psalms",
+        "songofsongs" | "canticles" => "songofsolomon",
+        "actsoftheapostles" => "acts",
+        "revelationofjohn" | "apocalypse" => "revelation",
+        "wahyuyohanes" | "wahyukepadayohanes" => "wahyu",
+        name => name,
+    };
+    exact_book(name)
+}
+
+fn exact_book(name: &str) -> Option<u8> {
+    let index = BOOKS.iter().position(|(code, english, indonesian, short)| {
+        squash(code) == name
+            || squash(english) == name
+            || squash(indonesian) == name
+            || short.split(' ').any(|s| s == name)
+    })?;
+    Some(index as u8 + 1)
+}
+
 fn squash(name: &str) -> String {
     name.chars().filter(|c| c.is_alphanumeric()).collect::<String>().to_lowercase()
 }
@@ -124,18 +158,12 @@ fn find_book(name: &str) -> Option<u8> {
     if !name.contains(char::is_alphabetic) {
         return None;
     }
-    let exact = BOOKS.iter().position(|(code, english, indonesian, short)| {
-        squash(code) == name
-            || squash(english) == name
-            || squash(indonesian) == name
-            || short.split(' ').any(|s| s == name)
-    });
-    let index = exact.or_else(|| {
-        BOOKS.iter().position(|(_, english, indonesian, _)| {
+    exact_book(name).or_else(|| {
+        let index = BOOKS.iter().position(|(_, english, indonesian, _)| {
             squash(english).starts_with(name) || squash(indonesian).starts_with(name)
-        })
-    })?;
-    Some(index as u8 + 1)
+        })?;
+        Some(index as u8 + 1)
+    })
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -146,6 +174,21 @@ pub struct Bible {
     pub language: String,
     pub license: String,
     pub attribution: String,
+}
+
+impl Bible {
+    /// Whether this is the one that comes with the app.
+    pub fn is_bundled(&self) -> bool {
+        self.abbreviation == "KJV" && self.license == "Public domain"
+    }
+}
+
+/// "TB", or "TB 2" and so on if that is taken.
+pub fn free_abbreviation<'a>(wanted: &str, taken: impl Iterator<Item = &'a str>) -> String {
+    let taken: Vec<String> = taken.map(str::to_lowercase).collect();
+    let numbered = (2..).map(|number| format!("{wanted} {number}"));
+    let mut names = std::iter::once(wanted.to_owned()).chain(numbered);
+    names.find(|name| !taken.contains(&name.to_lowercase())).expect("numbers never run out")
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -165,11 +208,16 @@ impl Database {
     pub fn save_bible(&mut self, bible: &Bible, verses: &[ImportedVerse]) -> Result<i64> {
         anyhow::ensure!(!verses.is_empty(), "the file contains no verses");
         let tx = self.conn.transaction()?;
-        tx.execute(
-            "DELETE FROM verse WHERE bible_id IN (SELECT id FROM bible WHERE abbreviation=?1)",
-            [&bible.abbreviation],
-        )?;
-        tx.execute("DELETE FROM bible WHERE abbreviation=?1", [&bible.abbreviation])?;
+        // The old copy goes last: the search index takes much longer to add
+        // verses right after removing others.
+        let old: Option<i64> = tx
+            .query_row(
+                "SELECT id FROM bible WHERE abbreviation=?1 COLLATE NOCASE",
+                [&bible.abbreviation],
+                |row| row.get(0),
+            )
+            .optional()?;
+        tx.execute("UPDATE bible SET abbreviation='replaced ' || id WHERE id=?1", [old])?;
         tx.execute(
             "INSERT INTO bible (abbreviation, name, language, license, attribution)
              VALUES (?1, ?2, ?3, ?4, ?5)",
@@ -186,8 +234,40 @@ impl Database {
                 insert.execute(params![id, v.book, v.chapter, v.verse, v.text])?;
             }
         }
+        tx.execute("DELETE FROM verse WHERE bible_id=?1", [old])?;
+        tx.execute("DELETE FROM bible WHERE id=?1", [old])?;
         tx.commit()?;
         Ok(id)
+    }
+
+    /// Changes what a Bible is called, not its text.
+    pub fn rename_bible(&self, bible: &Bible) -> Result<()> {
+        let taken: i64 = self.conn.query_row(
+            "SELECT count(*) FROM bible WHERE abbreviation=?1 COLLATE NOCASE AND id<>?2",
+            params![bible.abbreviation, bible.id],
+            |row| row.get(0),
+        )?;
+        anyhow::ensure!(taken == 0, "another Bible is called {} already", bible.abbreviation);
+        self.conn.execute(
+            "UPDATE bible SET abbreviation=?2, name=?3, language=?4, license=?5, attribution=?6
+             WHERE id=?1",
+            params![
+                bible.id,
+                bible.abbreviation,
+                bible.name,
+                bible.language,
+                bible.license,
+                bible.attribution
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_bible(&mut self, id: i64) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        tx.execute("DELETE FROM verse WHERE bible_id=?1", [id])?;
+        tx.execute("DELETE FROM bible WHERE id=?1", [id])?;
+        Ok(tx.commit()?)
     }
 
     pub fn bibles(&self) -> Result<Vec<Bible>> {
@@ -265,5 +345,62 @@ mod tests {
         assert!(db.search_verses(id, "old", 10).unwrap().is_empty());
         assert_eq!(db.search_verses(id, "new", 10).unwrap().len(), 1);
         assert_eq!(db.passage(id, parse_reference("yoh 3").unwrap()).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_second_copy_gets_a_name_of_its_own() {
+        let free = |taken: &[&str]| free_abbreviation("TB", taken.iter().copied());
+        assert_eq!(free(&["TB2", "KJV"]), "TB");
+        assert_eq!(free(&["tb", "TB 2"]), "TB 3");
+    }
+
+    #[test]
+    fn a_bible_can_be_saved_beside_an_open_library() {
+        let path = std::env::temp_dir().join(format!("openshow-beside-{}.db", std::process::id()));
+        let database = Database::open(&path).unwrap();
+        assert_eq!(database.path().as_deref(), Some(path.as_path()));
+        assert_eq!(Database::in_memory().unwrap().path(), None);
+        let bible = Bible { abbreviation: "AAA".into(), ..Bible::default() };
+        let verse = ImportedVerse { book: 1, chapter: 1, verse: 1, text: "words".into() };
+        Database::open_beside(&path).unwrap().save_bible(&bible, &[verse]).unwrap();
+        // The first connection sees it at once.
+        let id = database.bibles().unwrap()[0].id;
+        assert_eq!(database.search_verses(id, "words", 9).unwrap().len(), 1);
+        // While it is being written, the usage report does not wait.
+        let writer = Database::open_beside(&path).unwrap();
+        writer.conn.execute_batch("BEGIN IMMEDIATE").unwrap();
+        assert!(!database.log_usage(None, "Song", "").unwrap());
+        writer.conn.execute_batch("ROLLBACK").unwrap();
+        assert!(database.log_usage(None, "Song", "").unwrap());
+        drop((database, writer));
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn bibles_can_be_renamed_and_removed() {
+        let mut db = Database::in_memory().unwrap();
+        let verse = |text: &str| {
+            vec![ImportedVerse { book: 43, chapter: 3, verse: 16, text: text.into() }]
+        };
+        for name in ["AAA", "BBB"] {
+            let bible = Bible { abbreviation: name.into(), ..Bible::default() };
+            db.save_bible(&bible, &verse("same words")).unwrap();
+        }
+        let mut first = db.bibles().unwrap().remove(0);
+        first.abbreviation = "bbb".into();
+        assert!(db.rename_bible(&first).unwrap_err().to_string().contains("bbb"));
+        (first.abbreviation, first.name) = ("CCC".into(), "New name".into());
+        db.rename_bible(&first).unwrap();
+        // The words stay with it, and the other one keeps its own.
+        assert_eq!(db.search_verses(first.id, "words", 9).unwrap().len(), 1);
+        db.delete_bible(first.id).unwrap();
+        let left = db.bibles().unwrap();
+        assert_eq!((left.len(), left[0].abbreviation.as_str()), (1, "BBB"));
+        assert!(db.search_verses(first.id, "words", 9).unwrap().is_empty());
+        assert_eq!(db.search_verses(left[0].id, "words", 9).unwrap().len(), 1);
+        // Replacing does not mind how the letters are written.
+        let bible = Bible { abbreviation: "bbb".into(), ..Bible::default() };
+        db.save_bible(&bible, &verse("other")).unwrap();
+        assert_eq!(db.bibles().unwrap().len(), 1);
     }
 }

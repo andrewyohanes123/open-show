@@ -52,7 +52,7 @@ fn stem(path: &Path) -> String {
 }
 
 /// Files from older Windows programs are not in UTF-8.
-fn decode(bytes: &[u8]) -> String {
+pub(super) fn decode(bytes: &[u8]) -> String {
     let units = |bytes: &[u8], order: fn([u8; 2]) -> u16| {
         let units: Vec<u16> = bytes.as_chunks().0.iter().map(|pair| order(*pair)).collect();
         String::from_utf16_lossy(&units)

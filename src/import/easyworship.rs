@@ -254,8 +254,8 @@ fn read_entry(archive: &mut ZipArchive<BufReader<File>>, name: &str) -> Result<V
 }
 
 /// Works on a copy in memory, so the original can never be changed.
-fn database(mut bytes: Vec<u8>) -> Result<Connection> {
-    ensure!(bytes.starts_with(b"SQLite format 3\0") && bytes.len() > 100, "not a song database");
+pub(super) fn database(mut bytes: Vec<u8>) -> Result<Connection> {
+    ensure!(bytes.starts_with(b"SQLite format 3\0") && bytes.len() > 100, "not a database");
     // A copy has no write-ahead log, whatever the header says.
     if bytes[18] == 2 {
         (bytes[18], bytes[19]) = (1, 1);

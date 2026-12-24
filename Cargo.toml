@@ -1,6 +1,6 @@
 [package]
 name = "openshow"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 description = "Worship presentation software"
 repository = "https://github.com/andrewyohanes123/open-show"
@@ -24,6 +24,12 @@ uuid = { version = "1", features = ["v4", "v5"] }
 jiff = "0.2"
 hayro = "0.10"
 anyhow = "1"
+
+# As GPUI has them; used for file dialogs that start in a certain folder.
+[target.'cfg(target_os = "linux")'.dependencies]
+ashpd = { version = "0.13", default-features = false, features = ["async-io", "file_chooser", "raw_handle", "wayland"] }
+raw-window-handle = "0.6"
+url = "2"
 
 [profile.dev]
 debug = "line-tables-only"

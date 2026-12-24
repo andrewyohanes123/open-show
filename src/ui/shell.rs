@@ -1,7 +1,10 @@
 //! The main window: schedule, library, preview and live.
 
 mod alerts;
+mod bibles;
 mod chrome;
+mod session;
+mod stages;
 
 use super::{
     commands::{self, Command, Keys, Run, Scope, key_name},
@@ -20,7 +23,7 @@ use crate::{
         data_dir,
     },
     import::{
-        ImportedVerse, bible_file,
+        ImportedVerse,
         catalog::{self, OFFERS, Source},
         easyworship,
         song_file,
@@ -33,13 +36,16 @@ use gpui_kit::{
     component::{
         input::{Input, InputEvent, InputState},
         menu::AppMenuBar,
-        resizable::{ResizableState, h_resizable, resizable_panel, v_resizable},
+        resizable::{
+            ResizablePanelEvent, ResizableState, h_resizable, resizable_panel, v_resizable,
+        },
         tooltip::Tooltip,
     },
     prelude::*,
     *,
 };
 use alerts::AlertTarget;
+use bibles::BibleForm;
 use chrome::Jump;
 use std::{ops::Range, path::PathBuf};
 
@@ -53,6 +59,30 @@ enum Tab {
     Presentations,
     Themes,
     Screens,
+}
+
+impl Tab {
+    const ALL: [(Self, Command); 6] = [
+        (Self::Songs, Command::ShowSongs),
+        (Self::Scriptures, Command::ShowScriptures),
+        (Self::Media, Command::ShowMedia),
+        (Self::Presentations, Command::ShowPresentations),
+        (Self::Themes, Command::ShowThemes),
+        (Self::Screens, Command::ShowScreens),
+    ];
+
+    fn command(self) -> Command {
+        Self::ALL[self as usize].1
+    }
+
+    fn shown_by(command: Command) -> Option<Self> {
+        Self::ALL.into_iter().find(|(_, other)| *other == command).map(|(tab, _)| tab)
+    }
+
+    /// Whether it holds things that can go live.
+    fn is_content(self) -> bool {
+        !matches!(self, Self::Themes | Self::Screens)
+    }
 }
 
 /// Something dragged onto, or within, the schedule.
@@ -92,6 +122,10 @@ enum Overlay {
     Alerts,
     /// Asks before unsaved changes are dropped.
     NewSchedule,
+    /// Details of a Bible that is imported or renamed.
+    Bible(Box<BibleForm>),
+    /// Asks before a Bible is removed.
+    RemoveBible(Bible),
 }
 
 pub struct Shell {
@@ -99,6 +133,10 @@ pub struct Shell {
     focus: FocusHandle,
     /// Panel sizes, kept here so they survive a visit to the editor.
     splits: [Entity<ResizableState>; 3],
+    /// What the panels start with: width of the schedule, height of the
+    /// library if it was chosen, and the share of Preview.
+    start: (f32, Option<f32>, f32),
+    layout_timer: Option<Task<()>>,
     tab: Tab,
     song_search: Entity<InputState>,
     songs: Vec<SongSummary>,
@@ -118,6 +156,7 @@ pub struct Shell {
     presentations: Vec<(i64, Item)>,
     /// Slide strips of the preview and live areas, and what they last showed.
     strips: [(ScrollHandle, Option<usize>); 2],
+    schedule_scroll: (ScrollHandle, Option<usize>),
     theme_scroll: ScrollHandle,
     alert: Entity<InputState>,
     alert_target: AlertTarget,
@@ -210,7 +249,10 @@ impl Shell {
         .detach();
         cx.observe_window_bounds(window, |_, window, cx| {
             // Measured once the new size is on the screen.
-            cx.on_next_frame(window, |this, window, cx| this.fit_panels(window, cx));
+            cx.on_next_frame(window, |this, window, cx| {
+                this.fit_panels(window, cx);
+                this.remember_layout_soon(window, cx);
+            });
         })
         .detach();
         let (shell, own) = (cx.weak_entity(), window.window_handle());
@@ -242,13 +284,20 @@ impl Shell {
             });
         })
         .detach();
-        let appearance = cx.try_global::<Appearance>().copied().unwrap_or_default();
-        chrome::load_menus(appearance, cx);
+        let prefs = state.read(cx).prefs.clone();
+        chrome::load_menus(&prefs, cx);
+        let tab = Command::by_id(&prefs.tab).and_then(Tab::shown_by).unwrap_or(Tab::Songs);
         let mut this = Self {
             state,
             focus: cx.focus_handle(),
             splits: [(); 3].map(|_| cx.new(|_| ResizableState::default())),
-            tab: Tab::Songs,
+            start: (
+                prefs.schedule.unwrap_or(270.0),
+                prefs.library,
+                prefs.preview.unwrap_or(0.5).clamp(0.1, 0.9),
+            ),
+            layout_timer: None,
+            tab,
             song_search,
             songs: Vec::new(),
             song: None,
@@ -264,6 +313,7 @@ impl Shell {
             presentations: Vec::new(),
             theme_scroll: ScrollHandle::new(),
             strips: Default::default(),
+            schedule_scroll: Default::default(),
             alert,
             alert_target: AlertTarget::Live,
             menu_bar: AppMenuBar::new(cx),
@@ -281,6 +331,7 @@ impl Shell {
             status: None,
             _subscriptions: subscriptions,
         };
+        this.watch_session(window, cx);
         this.load_bibles(cx);
         this.find_songs(cx);
         this.load_media(cx);
@@ -299,82 +350,15 @@ impl Shell {
         }
     }
 
-    fn load_bibles(&mut self, cx: &mut Context<Self>) {
-        let bibles = self.state.read(cx).db.bibles();
-        if let Some(bibles) = self.report(bibles, cx) {
-            self.versions.retain(|id| bibles.iter().any(|bible| bible.id == *id));
-            if self.versions.is_empty() {
-                self.versions.extend(bibles.first().map(|bible| bible.id));
-            }
-            self.bibles = bibles;
-        }
-    }
-
-    /// Runs after the operator has seen the licence of an offered Bible.
-    fn add_bible(&mut self, index: usize, cx: &mut Context<Self>) {
-        self.offer = None;
-        match OFFERS[index].source {
-            Source::Download(url) => {
-                self.status = Some(format!("Downloading {}…", OFFERS[index].abbreviation).into());
-                let work = cx.background_spawn(async move { catalog::download(url) });
-                cx.spawn(async move |this, cx| {
-                    let verses = work.await;
-                    let _ = this.update(cx, |this, cx| this.store_bible(index, verses, cx));
-                })
-                .detach();
-            }
-            Source::LicensedFile => {
-                let picked = cx.prompt_for_paths(PathPromptOptions {
-                    files: true,
-                    directories: false,
-                    multiple: false,
-                    prompt: None,
-                });
-                cx.spawn(async move |this, cx| {
-                    let Ok(Ok(Some(paths))) = picked.await else { return };
-                    let Some(path) = paths.into_iter().next() else { return };
-                    let work = cx.background_spawn(async move {
-                        bible_file::parse(&std::fs::read(path)?)
-                    });
-                    let verses = work.await;
-                    let _ = this.update(cx, |this, cx| this.store_bible(index, verses, cx));
-                })
-                .detach();
-            }
-        }
-        cx.notify();
-    }
-
-    fn store_bible(
-        &mut self,
-        index: usize,
-        verses: anyhow::Result<Vec<ImportedVerse>>,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(verses) = self.report(verses, cx) else { return };
-        let bible = OFFERS[index].bible();
-        let saved = self.state.update(cx, |state, _| state.db.save_bible(&bible, &verses));
-        if self.report(saved, cx).is_some() {
-            self.status =
-                Some(format!("{} added: {} verses", bible.abbreviation, verses.len()).into());
-            self.load_bibles(cx);
-        }
-    }
-
     /// Reads song files, ZIPs of them, and anything EasyWorship writes.
-    fn import_songs(&mut self, cx: &mut Context<Self>) {
-        let picked = cx.prompt_for_paths(PathPromptOptions {
-            files: true,
-            directories: false,
-            multiple: true,
-            prompt: None,
-        });
+    fn import_songs(&mut self, window: &Window, cx: &mut Context<Self>) {
+        self.choose_files(true, window, cx, |this, paths, _, cx| this.read_songs(paths, cx));
+    }
+
+    fn read_songs(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+        self.status = Some("Importing songs…".into());
+        cx.notify();
         cx.spawn(async move |this, cx| {
-            let Ok(Ok(Some(paths))) = picked.await else { return };
-            let _ = this.update(cx, |this, cx| {
-                this.status = Some("Importing songs…".into());
-                cx.notify();
-            });
             let work = cx.background_spawn(async move {
                 let mut all = easyworship::Profile::default();
                 for path in paths {
@@ -423,35 +407,26 @@ impl Shell {
 
     /// Saves every song as a profile for EasyWorship.
     fn export_songs(&mut self, cx: &mut Context<Self>) {
-        let start = std::env::home_dir().unwrap_or_default();
-        let picked = cx.prompt_for_new_path(&start, Some("OpenShow.ewprofile"));
-        cx.spawn(async move |this, cx| {
-            let Ok(Ok(Some(path))) = picked.await else { return };
-            let path = named(path, "ewprofile");
-            let Ok(songs) = this.update(cx, |this, cx| {
-                this.status = Some("Exporting songs…".into());
-                cx.notify();
-                let songs = this.state.read(cx).db.all_songs();
-                this.report(songs, cx)
-            }) else {
-                return;
-            };
-            let Some(songs) = songs else { return };
+        self.choose_new_file("OpenShow.ewprofile", "ewprofile", cx, |this, path, cx| {
+            this.status = Some("Exporting songs…".into());
+            let songs = this.state.read(cx).db.all_songs();
+            let Some(songs) = this.report(songs, cx) else { return };
             let target = path.clone();
             let work = cx.background_spawn(async move {
                 let name = target.file_stem().unwrap_or_default().to_string_lossy().into_owned();
                 easyworship::export(&target, &name, &songs)
             });
-            let count = work.await;
-            let _ = this.update(cx, |this, cx| {
-                if let Some(count) = this.report(count, cx) {
-                    this.status =
-                        Some(format!("{count} songs saved to {}", path.display()).into());
-                    cx.notify();
-                }
-            });
-        })
-        .detach();
+            cx.spawn(async move |this, cx| {
+                let count = work.await;
+                let _ = this.update(cx, |this, cx| {
+                    if let Some(count) = this.report(count, cx) {
+                        this.status =
+                            Some(format!("{count} songs saved to {}", path.display()).into());
+                    }
+                });
+            })
+            .detach();
+        });
     }
 
     /// Adds the pictures, videos and presentations of an imported profile.
@@ -571,6 +546,8 @@ impl Shell {
     fn add_to_schedule(&mut self, item: Item, cx: &mut Context<Self>) {
         self.state.update(cx, |state, cx| {
             state.add(item);
+            // It may be far below what is live.
+            self.schedule_scroll.0.scroll_to_item(state.schedule.len() - 1);
             cx.notify();
         });
     }
@@ -579,6 +556,13 @@ impl Shell {
     /// the operator can still browse ahead by hand.
     fn follow_slides(&mut self, cx: &App) {
         let state = self.state.read(cx);
+        let (handle, shown) = &mut self.schedule_scroll;
+        if *shown != state.selected() {
+            *shown = state.selected();
+            if let Some(index) = state.selected() {
+                handle.scroll_to_item(index);
+            }
+        }
         let slides = [&state.preview, &state.live].map(|cue| cue.as_ref().map(|cue| cue.slide));
         for ((handle, shown), slide) in self.strips.iter_mut().zip(slides) {
             if *shown != slide {
@@ -603,14 +587,19 @@ impl Shell {
 
     /// Imports chosen files one by one, off the main thread.
     fn import_files(&mut self, into: Import, window: &mut Window, cx: &mut Context<Self>) {
-        let picked = cx.prompt_for_paths(PathPromptOptions {
-            files: true,
-            directories: false,
-            multiple: true,
-            prompt: None,
+        self.choose_files(true, window, cx, move |this, paths, window, cx| {
+            this.read_files(into, paths, window, cx)
         });
+    }
+
+    fn read_files(
+        &mut self,
+        into: Import,
+        paths: Vec<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         cx.spawn_in(window, async move |this, cx| {
-            let Ok(Ok(Some(paths))) = picked.await else { return };
             let presentation = into == Import::Presentation;
             let mut problems = Vec::new();
             for path in paths {
@@ -656,25 +645,17 @@ impl Shell {
             state.add_theme(Theme { name: title.to_owned(), ..theme });
         });
         self.theme_scroll.scroll_to_item(self.state.read(cx).theme);
-        self.tab = Tab::Themes;
+        self.show_tab(Tab::Themes, cx);
     }
 
     fn save_usage_report(&mut self, cx: &mut Context<Self>) {
-        let start = std::env::home_dir().unwrap_or_default();
-        let picked = cx.prompt_for_new_path(&start, Some("song-usage.csv"));
-        cx.spawn(async move |this, cx| {
-            if let Ok(Ok(Some(path))) = picked.await {
-                let path = named(path, "csv");
-                let _ = this.update(cx, |this, cx| {
-                    let csv = this.state.read(cx).db.usage_csv();
-                    let saved = csv.and_then(|csv| Ok(std::fs::write(&path, csv)?));
-                    if this.report(saved, cx).is_some() {
-                        this.status = Some(format!("Saved {}", path.display()).into());
-                    }
-                });
+        self.choose_new_file("song-usage.csv", "csv", cx, |this, path, cx| {
+            let csv = this.state.read(cx).db.usage_csv();
+            let saved = csv.and_then(|csv| Ok(std::fs::write(&path, csv)?));
+            if this.report(saved, cx).is_some() {
+                this.status = Some(format!("Saved {}", path.display()).into());
             }
-        })
-        .detach();
+        });
     }
 
     fn select_media(&mut self, id: i64, window: &mut Window, cx: &mut Context<Self>) {
@@ -839,14 +820,11 @@ impl Shell {
             }
             Target::Schedule(index) => self.change(cx, |state| {
                 if let Some(entry) = state.schedule.get_mut(index) {
-                    let theme = entry.theme.clone();
-                    *entry = match entry.kind {
-                        Kind::Presentation => {
-                            Item::from_deck(&song.title, slides.to_vec(), &theme)
-                        }
-                        _ => Item::from_song(song, &theme),
-                    };
-                    state.select(index);
+                    *entry = entry.edited(song, slides);
+                    // Live mode shows it only when it is selected again.
+                    if state.prefs.studio {
+                        state.select(index);
+                    }
                 }
             }),
             Target::Presentation(id) => {
@@ -893,24 +871,17 @@ impl Shell {
             },
         };
         let theme = item.theme.clone();
-        let details = item.song.and_then(|id| state.db.song(id).ok().flatten()).unwrap_or_default();
+        let details = item.song.and_then(|id| state.db.song(id).ok().flatten());
+        let details =
+            details.unwrap_or_else(|| Song { ccli: item.ccli.clone(), ..Song::default() });
         let song = Song { title: item.title.clone(), sections, ..details };
         self.edit(song, slides, Target::Schedule(index), theme, window, cx);
     }
 
     fn save_schedule(&mut self, cx: &mut Context<Self>) {
-        let start = self.schedule_path.as_deref().and_then(std::path::Path::parent);
-        let start = start.map(PathBuf::from).or_else(std::env::home_dir).unwrap_or_default();
         let name = self.schedule_path.as_deref().and_then(std::path::Path::file_name);
         let name = name.map_or("service.openshow".into(), |name| name.to_string_lossy());
-        let picked = cx.prompt_for_new_path(&start, Some(&name));
-        cx.spawn(async move |this, cx| {
-            if let Ok(Ok(Some(path))) = picked.await {
-                let path = named(path, "openshow");
-                let _ = this.update(cx, |this, cx| this.write_schedule(path, cx));
-            }
-        })
-        .detach();
+        self.choose_new_file(&name, "openshow", cx, |this, path, cx| this.write_schedule(path, cx));
     }
 
     fn write_schedule(&mut self, path: PathBuf, cx: &mut Context<Self>) {
@@ -922,30 +893,18 @@ impl Shell {
         }
     }
 
-    fn open_schedule(&mut self, cx: &mut Context<Self>) {
-        let picked = cx.prompt_for_paths(PathPromptOptions {
-            files: true,
-            directories: false,
-            multiple: false,
-            prompt: None,
-        });
-        cx.spawn(async move |this, cx| {
-            if let Ok(Ok(Some(paths))) = picked.await
-                && let Some(path) = paths.into_iter().next()
-            {
-                let _ = this.update(cx, |this, cx| {
-                    let result = this.state.update(cx, |state, cx| {
-                        cx.notify();
-                        state.open_schedule(&path)
-                    });
-                    if this.report(result, cx).is_some() {
-                        this.saved = this.state.read(cx).schedule.clone();
-                        this.schedule_path = Some(path);
-                    }
-                });
+    fn open_schedule(&mut self, window: &Window, cx: &mut Context<Self>) {
+        self.choose_files(false, window, cx, |this, paths, _, cx| {
+            let path = paths[0].clone();
+            let result = this.state.update(cx, |state, cx| {
+                cx.notify();
+                state.open_schedule(&path)
+            });
+            if this.report(result, cx).is_some() {
+                this.saved = this.state.read(cx).schedule.clone();
+                this.schedule_path = Some(path);
             }
-        })
-        .detach();
+        });
     }
 
     /// Starts over, but not without asking when that would lose something.
@@ -959,10 +918,7 @@ impl Shell {
 
     fn clear_schedule(&mut self, cx: &mut Context<Self>) {
         (self.schedule_path, self.saved) = (None, Vec::new());
-        self.change(cx, |state| {
-            state.schedule.clear();
-            state.selected = None;
-        });
+        self.change(cx, |state| state.replace_schedule(Vec::new()));
     }
 
     fn new_schedule_dialog(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1144,7 +1100,8 @@ impl Shell {
 
     fn schedule(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let state = self.state.read(cx);
-        let selected = state.selected;
+        let (selected, live) = (state.selected(), state.live_entry());
+        let studio = state.prefs.studio;
         let rows = state.schedule.iter().enumerate().map(|(index, item)| {
             let title: SharedString = item.title.clone().into();
             let glyph = match item.kind {
@@ -1153,19 +1110,36 @@ impl Shell {
                 Kind::Media => "image",
                 Kind::Presentation => "presentation",
             };
+            let ink = if live == Some(index) { palette().live } else { palette().muted };
+            let small = |button: Stateful<Div>| button.h_6().min_w_6().px_1();
             row(("entry", index), selected == Some(index))
-                .child(icon(glyph).text_color(rgb(palette().muted)))
+                .pr_1()
+                .child(icon(glyph).text_color(rgb(ink)))
                 .child(div().flex_1().min_w_0().truncate().child(title.clone()))
-                .child(icon_button(("remove", index), "x", "Remove from the schedule", false).on_click(cx.listener(
-                    move |this, _, _, cx| {
-                        cx.stop_propagation();
-                        this.change(cx, |state| state.remove(index))
-                    },
-                )))
+                .child(
+                    div()
+                        .flex()
+                        .flex_none()
+                        // Selecting may show an item to everyone, editing must not.
+                        .when(item.editable(), |this| {
+                            this.child(small(icon_button(("edit", index), "pencil", "Edit", false))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    cx.stop_propagation();
+                                    this.edit_entry(index, window, cx)
+                                })))
+                        })
+                        .child(
+                            small(icon_button(("remove", index), "x", "Remove from the schedule", false))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.change(cx, |state| state.remove(index))
+                                })),
+                        ),
+                )
                 .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
                     window.focus(&this.focus, cx);
                     match event.click_count() {
-                        2 => this.edit_entry(index, window, cx),
+                        2 if studio => this.edit_entry(index, window, cx),
                         _ => this.change(cx, |state| state.select(index)),
                     }
                 }))
@@ -1187,6 +1161,7 @@ impl Shell {
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
+                    .track_scroll(&self.schedule_scroll.0)
                     .p_2()
                     .drag_over::<Dragged>(|style, _, _, _| style.bg(rgb(palette().raised)))
                     .on_drop(cx.listener(move |this, dragged: &Dragged, _, cx| {
@@ -1211,105 +1186,6 @@ impl Shell {
         }
     }
 
-    fn stage(&self, live: bool, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
-        // A low window keeps its height for the slide itself.
-        let tile = if window.viewport_size().height < px(760.0) { 92.0 } else { 148.0 };
-        let state = self.state.read(cx);
-        let cue: Option<&Cue> = if live { state.live.as_ref() } else { state.preview.as_ref() };
-        let color = if live { palette().live } else { palette().accent };
-        let title = if live { "Live" } else { "Preview" };
-        let hidden = live && state.screen != Screen::Show;
-        let active = cue.is_some() && live == state.on_live;
-        let tiles = cue.into_iter().flat_map(|cue| {
-            cue.item.slides.iter().enumerate().map(|(index, slide)| {
-                let current = index == cue.slide;
-                div()
-                    .id((title, index))
-                    .w(px(tile))
-                    .flex_none()
-                    .cursor_pointer()
-                    .child(
-                        div()
-                            .h(px(tile * 9.0 / 16.0))
-                            .border_2()
-                            .border_color(rgb(if current { color } else { palette().line }))
-                            .child(slide_view(Some(slide.clone()), cue.item.theme.clone())),
-                    )
-                    .child(div().pt_1().text_xs().truncate().text_color(rgb(palette().muted))
-                        .child(slide.label.clone()))
-                    .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
-                        window.focus(&this.focus, cx);
-                        let double = event.click_count() == 2;
-                        this.change(cx, |state| {
-                            state.on_live = live;
-                            let cue = if live { &mut state.live } else { &mut state.preview };
-                            if let Some(cue) = cue {
-                                cue.slide = index;
-                            }
-                            if double && !live {
-                                state.go_live();
-                            }
-                        })
-                    }))
-            })
-        });
-        let name = cue.map(|cue| cue.item.title.clone()).unwrap_or_default();
-        let clip = state.live_clip(cx).filter(|_| live);
-        let clip = clip.map(|clip| (clip.clone(), clip.read(cx).paused()));
-        div()
-            .size_full()
-            .flex()
-            .flex_col()
-            .child(
-                heading(title, color)
-                    // The arrow keys move through this one.
-                    .when(active, |this| {
-                        this.child(
-                            div()
-                                .id(("active", usize::from(live)))
-                                .tooltip(tip_of("The arrow keys move through these slides"))
-                                .child(icon("keyboard").text_color(rgb(palette().muted))),
-                        )
-                    })
-                    .child(div().flex_1().min_w_0().truncate().font_weight(FontWeight::NORMAL)
-                        .text_color(rgb(palette().muted)).child(name))
-                    .when_some(clip, |this, (clip, paused)| {
-                        let (glyph, label) =
-                            if paused { ("play", "Play") } else { ("pause", "Pause") };
-                        this.child(button("pause", Some(glyph), label, false).h_7().on_click(
-                            move |_, _, cx| clip.update(cx, |clip, cx| clip.toggle_pause(cx)),
-                        ))
-                    })
-                    .when(!live, |this| {
-                        this.child(button("go-live", Some("play"), "Go live", cue.is_some())
-                            .h_7()
-                            .tooltip(command_tip(Command::GoLive, cx))
-                            .on_click(Self::runs(Command::GoLive, cx)))
-                    }),
-            )
-            .child(div().flex_1().min_h_0().p_3().bg(rgb(palette().field)).children(cue.map(|cue| {
-                let slide = if live { state.live_slide() } else { cue.current().cloned() };
-                match state.screen {
-                    Screen::Black if live => div().size_full().bg(black()).into_any_element(),
-                    Screen::Logo if live => output::logo(&state.logo, px(40.0)),
-                    _ => slide_view(slide.filter(|_| !hidden), cue.item.theme.clone())
-                        .into_any_element(),
-                }
-            })))
-            .child(
-                div()
-                    .id(if live { "live-tiles" } else { "preview-tiles" })
-                    .h(px(tile * 9.0 / 16.0 + 43.0))
-                    .flex_none()
-                    .flex()
-                    .gap_2()
-                    .p_2()
-                    .overflow_x_scroll()
-                    .track_scroll(&self.strips[usize::from(live)].0)
-                    .children(tiles),
-            )
-    }
-
     /// Keeps the lists from crowding out the slides in a window made smaller.
     fn fit_panels(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let room = window.viewport_size();
@@ -1331,7 +1207,8 @@ impl Shell {
             Tab::Themes => self.theme_list(cx).into_any_element(),
             Tab::Screens => self.screen_list(window, cx).into_any_element(),
         };
-        let tab = |glyph, command: Command, value: Tab| {
+        let tab = |glyph, value: Tab| {
+            let command = value.command();
             let on = self.tab == value;
             let ink = if on { palette().text } else { palette().muted };
             div()
@@ -1370,24 +1247,34 @@ impl Shell {
                     .mb_2()
                     .border_b_1()
                     .border_color(rgb(palette().line))
-                    .child(tab("music", Command::ShowSongs, Tab::Songs))
-                    .child(tab("book-open-text", Command::ShowScriptures, Tab::Scriptures))
-                    .child(tab("image", Command::ShowMedia, Tab::Media))
-                    .child(tab("presentation", Command::ShowPresentations, Tab::Presentations))
-                    .child(tab("palette", Command::ShowThemes, Tab::Themes))
-                    .child(tab("monitor", Command::ShowScreens, Tab::Screens)),
+                    .child(tab("music", Tab::Songs))
+                    .child(tab("book-open-text", Tab::Scriptures))
+                    .child(tab("image", Tab::Media))
+                    .child(tab("presentation", Tab::Presentations))
+                    .child(tab("palette", Tab::Themes))
+                    .child(tab("monitor", Tab::Screens)),
             )
-            .child(div().flex_1().min_h_0().child(body))
+            .child(
+                div()
+                    .flex()
+                    .flex_1()
+                    .min_h_0()
+                    .child(div().flex_1().min_w_0().h_full().child(body))
+                    .children(self.prepared(cx)),
+            )
     }
 
     fn song_list(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         // The tools that are used least give up their names first.
-        let narrow = window.viewport_size().width < px(1180.0);
+        let state = self.state.read(cx);
+        let studio = state.prefs.studio;
+        let taken = if studio || state.preview.is_none() { px(0.0) } else { stages::PREPARED };
+        let narrow = window.viewport_size().width - taken < px(1180.0);
         let name = move |name: &'static str| if narrow { "" } else { name };
         let list = uniform_list(
             "song-list",
             self.songs.len(),
-            cx.processor(|this, range: Range<usize>, _, cx| {
+            cx.processor(move |this, range: Range<usize>, _, cx| {
                 range
                     .filter_map(|index| this.songs.get(index).cloned().map(|song| (index, song)))
                     .map(|(index, song)| {
@@ -1416,8 +1303,10 @@ impl Shell {
                             .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
                                 window.focus(&this.focus, cx);
                                 this.preview_song(id, cx);
-                                if event.click_count() == 2 {
-                                    this.edit_library_song(window, cx);
+                                match event.click_count() {
+                                    2 if studio => this.edit_library_song(window, cx),
+                                    2 => this.change(cx, AppState::go_live),
+                                    _ => {}
                                 }
                             }))
                             .on_drag(Dragged::Song(id, title), |dragged, _, _, cx| ghost(dragged, cx))
@@ -1452,7 +1341,7 @@ impl Shell {
                             )
                             .build(window, cx)
                         })
-                        .on_click(cx.listener(|this, _, _, cx| this.import_songs(cx))))
+                        .on_click(Self::runs(Command::ImportSongs, cx)))
                     .child(button("export-songs", Some("file-up"), name("Export to EasyWorship"), false)
                         .tooltip(command_tip(Command::ExportSongs, cx))
                         .on_click(cx.listener(|this, _, _, cx| this.export_songs(cx))))
@@ -1494,156 +1383,6 @@ impl Shell {
             })
             .when(self.songs.is_empty(), |this| this.child(hint("No song matches")))
             .child(div().flex_1().min_h_0().px_2().child(list))
-    }
-
-    fn verse_list(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let versions = self.bibles.iter().enumerate().map(|(index, bible)| {
-            let id = bible.id;
-            let place = self.versions.iter().position(|chosen| *chosen == id);
-            row(("bible", index), place.is_some())
-                .child(div().w_12().font_weight(FontWeight::SEMIBOLD).child(bible.abbreviation.clone()))
-                .child(div().flex_1().min_w_0().truncate().text_color(rgb(palette().muted))
-                    .child(bible.name.clone()))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    match this.versions.iter().position(|chosen| *chosen == id) {
-                        Some(at) if this.versions.len() > 1 => {
-                            this.versions.remove(at);
-                        }
-                        Some(_) => {}
-                        None => {
-                            this.versions.truncate(1);
-                            this.versions.push(id);
-                        }
-                    }
-                    this.find_verses(cx);
-                }))
-        });
-        let offers = OFFERS.iter().enumerate().filter_map(|(index, offer)| {
-            if self.bibles.iter().any(|bible| bible.abbreviation == offer.abbreviation) {
-                return None;
-            }
-            let (glyph, action) = match offer.source {
-                Source::Download(_) => ("download", "Accept and download"),
-                Source::LicensedFile => ("file-down", "Choose licensed file"),
-            };
-            let open = self.offer == Some(index);
-            Some(
-                div()
-                    .child(
-                        row(("offer", index), open)
-                            .text_color(rgb(palette().muted))
-                            .child(icon(glyph).text_color(rgb(palette().muted)))
-                            .child(div().w_10().child(offer.abbreviation))
-                            .child(div().flex_1().min_w_0().truncate().child(offer.name))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.offer = (!open).then_some(index);
-                                cx.notify();
-                            })),
-                    )
-                    .when(open, |this| {
-                        this.child(
-                            div()
-                                .p_2()
-                                .flex()
-                                .flex_col()
-                                .gap_1()
-                                .text_xs()
-                                .child(offer.license)
-                                .child(div().text_color(rgb(palette().muted)).child(offer.attribution))
-                                .child(button(("accept", index), None, action, true).on_click(
-                                    cx.listener(move |this, _, _, cx| this.add_bible(index, cx)),
-                                )),
-                        )
-                    }),
-            )
-        });
-        let nothing_found =
-            self.verses.is_empty() && !self.verse_search.read(cx).value().trim().is_empty();
-        let language = self
-            .versions
-            .first()
-            .and_then(|id| self.bibles.iter().find(|bible| bible.id == *id))
-            .map(|bible| bible.language.clone())
-            .unwrap_or_default();
-        let list = uniform_list(
-            "verse-list",
-            self.verses.len(),
-            cx.processor(move |this, range: Range<usize>, _, cx| {
-                range
-                    .filter_map(|index| this.verses.get(index).cloned().map(|verse| (index, verse)))
-                    .map(|(index, verse)| {
-                        let reference = crate::db::bibles::Reference {
-                            book: verse.book,
-                            chapter: verse.chapter,
-                            verses: Some((verse.verse, verse.verse)),
-                        };
-                        let place = format!(
-                            "{} {}:{}",
-                            book_name(verse.book, &language),
-                            verse.chapter,
-                            verse.verse
-                        );
-                        row(("verse", index), false)
-                            .child(div().w(px(150.0)).flex_none().truncate()
-                                .text_color(rgb(palette().accent)).child(place))
-                            .child(div().flex_1().min_w_0().truncate().child(verse.text))
-                            .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
-                                window.focus(&this.focus, cx);
-                                this.preview_scripture(reference, cx);
-                                if event.click_count() == 2 {
-                                    this.change(cx, AppState::go_live);
-                                }
-                            }))
-                    })
-                    .collect::<Vec<_>>()
-            }),
-        )
-        .size_full();
-        div()
-            .size_full()
-            .flex()
-            .child(
-                div()
-                    .id("versions")
-                    .w(px(240.0))
-                    .flex_none()
-                    .px_2()
-                    .overflow_y_scroll()
-                    .children(versions)
-                    .children(offers)
-                    .child(hint("Pick a second translation to show both together")),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .flex()
-                    .flex_col()
-                    .child(
-                        div()
-                            .flex()
-                            .flex_none()
-                            .items_center()
-                            .gap_1()
-                            .px_2()
-                            .pb_2()
-                            .child(div().w(px(320.0)).child(Input::new(&self.verse_search)))
-                            .child(button("add-passage", Some("plus"), "Add passage", false)
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.preview_reference(cx);
-                                    let cue = this.state.read(cx).preview.clone();
-                                    if let Some(cue) = cue
-                                        && cue.item.kind == Kind::Scripture
-                                    {
-                                        this.add_to_schedule(cue.item, cx);
-                                    }
-                                }))),
-                    )
-                    .when(nothing_found, |this| {
-                        this.child(hint("No verse matches in the first translation"))
-                    })
-                    .child(div().flex_1().min_h_0().px_2().child(list)),
-            )
     }
 
     fn media_list(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1824,7 +1563,7 @@ impl Shell {
                             cue.item.theme = theme.clone();
                         }
                         if let Some(entry) =
-                            state.selected.and_then(|at| state.schedule.get_mut(at))
+                            state.selected().and_then(|at| state.schedule.get_mut(at))
                         {
                             entry.theme = theme;
                         }
@@ -1986,14 +1725,6 @@ fn readable_size(bytes: u64) -> String {
     }
 }
 
-/// Completes a file name typed without its ending.
-fn named(mut path: std::path::PathBuf, extension: &str) -> std::path::PathBuf {
-    if path.extension().is_none() {
-        path.set_extension(extension);
-    }
-    path
-}
-
 fn grid(id: &'static str) -> Stateful<Div> {
     div()
         .id(id)
@@ -2069,7 +1800,10 @@ fn ghost(dragged: &Dragged, cx: &mut App) -> Entity<Ghost> {
 
 impl Render for Shell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let library = (window.viewport_size().height * 0.38).clamp(px(200.0), px(360.0));
+        let (schedule, library, _) = self.start;
+        let library = library.map(px).unwrap_or_else(|| {
+            (window.viewport_size().height * 0.38).clamp(px(200.0), px(360.0))
+        });
         let content = match &self.song_editor {
             Some((editor, _)) => editor.clone().into_any_element(),
             None => div()
@@ -2090,7 +1824,7 @@ impl Render for Shell {
                             .with_state(&self.splits[0])
                             .child(
                                 resizable_panel()
-                                    .size(px(270.0))
+                                    .size(px(schedule))
                                     .fixed()
                                     .child(card(self.schedule(cx))),
                             )
@@ -2098,12 +1832,7 @@ impl Render for Shell {
                                 resizable_panel().child(
                                     v_resizable("rows")
                                         .with_state(&self.splits[1])
-                                        .child(resizable_panel().child(
-                                            h_resizable("stages")
-                                                .with_state(&self.splits[2])
-                                                .child(resizable_panel().child(card(self.stage(false, window, cx))))
-                                                .child(resizable_panel().child(card(self.stage(true, window, cx)))),
-                                        ))
+                                        .child(resizable_panel().child(self.stages(window, cx)))
                                         .child(
                                             // Bigger windows give their room to the slides.
                                             resizable_panel()

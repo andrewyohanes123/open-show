@@ -74,7 +74,8 @@ macro_rules! commands {
                 match self { $($(Self::$name => Scope::$scope,)*)* }
             }
 
-            /// The keys EasyWorship 7 uses, where it has any.
+            /// The keys EasyWorship 7 uses, where it has any. Only the arrows
+            /// differ: left and right turn slides, up and down change items.
             pub fn standard_keys(self) -> &'static [&'static str] {
                 match self { $($(Self::$name => &[$($key),*],)*)* }
             }
@@ -91,14 +92,15 @@ commands! {
         SwapScreens Main "swap-screens" "Switch between output and controls" ["ctrl-space"]
         Output Main "output" "Turn output on or off" []
         PauseClip Main "pause-clip" "Pause or play video" []
+        SongCredits Main "song-credits" "Show song credits" []
     }
     "Move" {
-        NextSlide Main "next-slide" "Next slide" ["down"]
-        PreviousSlide Main "previous-slide" "Previous slide" ["up"]
+        NextSlide Main "next-slide" "Next slide" ["right"]
+        PreviousSlide Main "previous-slide" "Previous slide" ["left"]
         FirstSlide Main "first-slide" "First slide" ["home"]
         LastSlide Main "last-slide" "Last slide" ["end"]
-        NextItem Main "next-item" "Next item in the schedule" ["right"]
-        PreviousItem Main "previous-item" "Previous item in the schedule" ["left"]
+        NextItem Main "next-item" "Next item in the schedule" ["down"]
+        PreviousItem Main "previous-item" "Previous item in the schedule" ["up"]
         JumpVerse Main "jump-verse" "Go to a verse: key, number, Enter" ["v"]
         JumpChorus Main "jump-chorus" "Go to a chorus: key, number, Enter" ["c"]
         JumpBridge Main "jump-bridge" "Go to a bridge: key, number, Enter" []
@@ -127,6 +129,7 @@ commands! {
         NewSong Main "new-song" "New song" []
         NewPresentation Main "new-presentation" "New presentation" []
         ImportSongs Main "import-songs" "Import songs" []
+        ImportBible Main "import-bible" "Import Bible" []
         ImportMedia Main "import-media" "Import pictures, video and sound" []
         ImportPresentation Main "import-presentation" "Import PowerPoint" []
         ThemesFromFiles Main "themes-from-files" "New themes from pictures or video" []
@@ -134,6 +137,7 @@ commands! {
         UsageReport Main "usage-report" "Save song usage report" []
     }
     "View" {
+        StudioMode Main "studio-mode" "Studio mode" []
         FollowSystem Main "appearance-system" "Same as the computer" []
         LightMode Main "appearance-light" "Light" []
         DarkMode Main "appearance-dark" "Dark" []
@@ -204,7 +208,7 @@ impl Command {
         }
     }
 
-    fn by_id(id: &str) -> Option<Self> {
+    pub fn by_id(id: &str) -> Option<Self> {
         Self::ALL.iter().copied().find(|command| command.id() == id)
     }
 }
@@ -301,6 +305,18 @@ impl Choices {
         for keys in self.0.values_mut() {
             keys.retain(|key| parse(key).is_some());
         }
+        // A key the operator chose stays theirs when a new version gives it to
+        // another command.
+        for (id, keys) in self.0.clone() {
+            let Some(command) = Command::by_id(&id) else { continue };
+            for key in keys {
+                while let Some(owner) =
+                    self.owner(&key, command).filter(|owner| self.is_standard(*owner))
+                {
+                    self.release(owner, &key);
+                }
+            }
+        }
         self
     }
 }
@@ -392,6 +408,18 @@ mod tests {
         let choices = choices.checked();
         assert_eq!(choices.keys(Command::GoLive), ["enter"]);
         assert_eq!(serde_json::to_string(&choices).unwrap(), r#"{"go-live":["enter"]}"#);
+    }
+
+    #[test]
+    fn chosen_keys_win_over_new_standard_ones() {
+        // Saved when the arrows up and down still turned slides.
+        let saved = r#"{"next-slide":["down","space"],"output":["f11"]}"#;
+        let choices: Choices = serde_json::from_str(saved).unwrap();
+        let choices = choices.checked();
+        assert_eq!(choices.keys(Command::NextSlide), ["down", "space"]);
+        assert!(choices.keys(Command::NextItem).is_empty());
+        assert_eq!(choices.keys(Command::PreviousItem), ["up"]);
+        assert_eq!(choices.keys(Command::Output), ["f11"]);
     }
 
     #[test]

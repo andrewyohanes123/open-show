@@ -58,7 +58,8 @@ fn picture(state: &AppState, display: &str) -> Picture {
         (_, None) => Picture::Black,
         (screen, Some(cue)) => {
             // Kept without the running clock, which must not cause a fade.
-            let slide = (screen == Screen::Show).then(|| cue.current().cloned()).flatten();
+            let slide = cue.current().filter(|_| screen == Screen::Show);
+            let slide = slide.map(|slide| state.shown(&cue.item, slide));
             let setup = state.screens.get(display).cloned().unwrap_or_default();
             Picture::Slide(Box::new((slide, state.theme_on(&setup, &cue.item))))
         }

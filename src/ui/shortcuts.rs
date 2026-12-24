@@ -238,7 +238,8 @@ impl Render for ShortcutsDialog {
                     .pb_3()
                     .child(
                         div().pb_3().text_sm().text_color(rgb(palette().muted)).child(
-                            "The standard keys are those of EasyWorship 7. \
+                            "The standard keys are those of EasyWorship 7, except that the arrows \
+                             left and right turn slides. \
                              A key may be used once in the main window and once in the editor.",
                         ),
                     )

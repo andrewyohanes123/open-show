@@ -6,6 +6,7 @@ mod toolbar;
 
 use super::{
     commands::{Command, Run, Scope},
+    files,
     font_picker::{FontEvent, Fonts, fonts},
     palette::palette,
     viewport::{LEAST, MOST, Viewport},
@@ -472,14 +473,20 @@ impl SongEditor {
     }
 
     fn add_pictures(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let picked = cx.prompt_for_paths(PathPromptOptions {
-            files: true,
-            directories: false,
-            multiple: true,
-            prompt: None,
-        });
+        let picked = files::choose(true, window, cx);
         cx.spawn_in(window, async move |this, cx| {
-            let Ok(Ok(Some(paths))) = picked.await else { return };
+            let paths = match picked.await {
+                Ok(paths) => paths,
+                Err(error) => {
+                    let _ = this.update(cx, |this, cx| {
+                        this.status = Some(format!("{error:#}").into());
+                        cx.notify();
+                    });
+                    return;
+                }
+            };
+            let Some(first) = paths.first() else { return };
+            let _ = cx.update(|_, cx| files::used(first, cx));
             let read = |path: PathBuf| {
                 let media = media::import(&path).ok().filter(|it| it.kind == MediaKind::Image);
                 let size = media.and_then(|it| Some((image::image_dimensions(&it.path).ok()?, it.path)));

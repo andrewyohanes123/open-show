@@ -371,6 +371,7 @@ dependencies = [
  "futures-channel",
  "futures-util",
  "getrandom 0.4.4",
+ "raw-window-handle",
  "serde",
  "serde_repr",
  "wayland-backend",
@@ -5246,9 +5247,10 @@ dependencies = [
 
 [[package]]
 name = "openshow"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
+ "ashpd 0.13.13",
  "gpui-kit",
  "gstreamer",
  "gstreamer-app",
@@ -5257,11 +5259,13 @@ dependencies = [
  "image",
  "jiff 0.2.46",
  "quick-xml 0.38.4",
+ "raw-window-handle",
  "rusqlite",
  "serde",
  "serde_json",
  "smallvec",
  "ureq",
+ "url",
  "uuid",
  "winresource",
  "zip",

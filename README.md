@@ -2,22 +2,23 @@
 
 A presentation app for worship services. It takes songs, Bible verses, media and slides from your schedule to the congregation's screens. Runs on Windows and Linux, written in Rust with GPUI Kit.
 
-![The main window in light mode, with a carol live over a moving background](docs/light.webp)
+![Live mode: the carol selected in the schedule is on the screens, over a moving background](docs/light.webp)
 
 <details>
-<summary>Dark mode and the slide editor</summary>
+<summary>Studio mode in dark, and the slide editor</summary>
 
-![The main window in dark mode](docs/dark.webp)
+![Studio mode in dark: the preview beside what is live](docs/dark.webp)
 ![The slide editor with a text box and a shape](docs/editor.webp)
 
 </details>
 
-- **Schedule, preview and live** side by side, with a separate output for each screen: audience, stage or off.
+- **Live mode and Studio mode**: show each item as soon as you select it, or check it in a preview first.
+- **A separate output for each screen**: audience, stage or off.
 - **Songs** with search by title, number or words, and an editor with alignment, indents, tab stops and a ruler.
-- **Bible verses** in one or two translations at a time.
+- **Bible verses** in one or two translations at a time, and import of whole translations in eight formats.
 - **Presentations** with text boxes, pictures and shapes on a canvas you can zoom, and PowerPoint import.
 - **Themes** with moving backgrounds. Make your own from any picture or video.
-- **EasyWorship's keyboard shortcuts**, which you can change.
+- **Keyboard shortcuts** much like EasyWorship's, which you can change.
 - **Light and dark mode**, or the same as the computer.
 
 ## Install
@@ -46,10 +47,28 @@ On Windows, PowerPoint import uses LibreOffice, or Microsoft PowerPoint if Libre
 
 ## How it works
 
-1. **Library** (bottom): choose a tab, search, and click an item to see it in the preview. Press `+` or drag the item to add it to the schedule.
-2. **Schedule** (left): click to preview, drag to reorder, double-click to edit. This edits the copy in the schedule, not the song in the library.
-3. **Preview → Live**: *Go live* sends the item to the screens. Click any slide to jump to it.
+1. **Library** (bottom): choose a tab, search, and press `+` or drag an item to add it to the schedule.
+2. **Schedule** (left): select an item to show it. Drag to reorder, and press the pencil to edit. This edits the copy in the schedule, not the song in the library.
+3. **Live** (top): the slides of the item on the screens. Click any slide to jump to it.
 4. **Output** turns the screens on. Choose what each screen shows, and its theme, in the **Screens** tab.
+
+### Live mode and Studio mode
+
+The **Studio mode** button in the toolbar switches between the two. Switching never changes what is on the screens.
+
+| | Live mode (standard) | Studio mode |
+|---|---|---|
+| Selecting an item in the schedule | Shows its first slide on the screens at once | Shows it in the preview |
+| `→` and `←` | Step through the live slides, then on to the next or previous item | The same, but moving to another item only changes the preview |
+| *Go live*, `PageDown` | Shows the library item in the small preview | Sends the preview to the screens |
+| Clicking a library item | Opens a small preview beside the library | Opens it in the preview |
+| Double-clicking a song | In the library: shows it on the screens | In the schedule: edits it |
+
+In Live mode only selecting changes the screens. Adding, moving, removing or editing items does not, and neither does opening a schedule. If Black or Logo is on, it stays on while you select, so you can prepare behind it. If you edit the item that is live, *Show changes* puts the new version on the screens.
+
+**Song credits** on the Live panel shows or hides the line with the song's number, author and copyright. It starts hidden. Some song licences, such as CCLI's, require that line on the screen. Bible references always stay.
+
+OpenShow remembers the mode, song credits, window and panel sizes, library tab, chosen Bibles and last folder. It never turns the output on by itself when it starts.
 
 If a projector is unplugged during a service, its output returns when it is connected again. With a single screen, `Ctrl+Space` switches between the output and the controls.
 
@@ -69,13 +88,13 @@ The ruler above the slide sets the selected paragraph's left and right indent, f
 
 ## Keyboard shortcuts
 
-These follow EasyWorship 7. Open **View → Keyboard shortcuts** to search the list, assign other keys, or go back to the standard ones. If a key is already in use, OpenShow says where.
+Most of these are EasyWorship 7's. The arrow keys are the other way round: left and right step through slides, up and down through the schedule. Open **View → Keyboard shortcuts** to search the list, assign other keys, or go back to the standard ones. If a key is already in use, OpenShow says where.
 
 | Live | |
 |---|---|
 | `PageDown` | Go live |
-| `↓` / `↑` | Next / previous slide |
-| `→` / `←` | Next / previous item in the schedule |
+| `→` / `←` | Next / previous slide, then the next / previous item |
+| `↓` / `↑` | Next / previous item in the schedule |
 | `Home` / `End` | First / last slide |
 | A number, then `Enter` | Go to that slide |
 | `V` / `C`, a number, then `Enter` | Go to that verse / chorus |
@@ -107,15 +126,31 @@ These follow EasyWorship 7. Open **View → Keyboard shortcuts** to search the l
 | `Ctrl+B` / `I` / `U` | Bold / italic / underline |
 | `Ctrl+L` / `E` / `R` / `J` | Align left / centre / right / justify |
 
-You can give a key to every other command too, such as turning the output on or opening a library tab.
+You can give a key to every other command too, such as Studio mode, song credits, turning the output on or opening a library tab.
 
 ## Fill your library
 
 - **Songs:** *Import songs* reads plain text, RTF, OpenLyrics, OpenSong, text files from your SongSelect account, and ZIP files full of these. It recognises section names (`Verse 1`, `Chorus`, …) and skips songs you already have with the same words.
 - **PowerPoint:** *Import PowerPoint* in the Presentations tab reads PPTX, PPT, ODP and PDF.
-- **Bibles:** download the Indonesian AYT and TSI from the Scriptures tab after accepting their licences. Other translations, such as TB and TB2, come from your church's own file (USFX, USFM, OSIS or Zefania, zipped or not).
+- **Bibles:** *Import Bible* in the Scriptures tab reads whole translations, one or several files at a time. See the formats below. You can also download the Indonesian AYT and TSI there after accepting their licences.
 - **Verses:** type a reference (`john 3:16`, `yoh 3:16-17`) or a few words of the verse. Choose a second translation to show both.
-- **CCLI reports:** *Usage report* saves the songs you have shown to a CSV file, with CCLI numbers and dates.
+- **CCLI reports:** *Usage report* saves the songs you have shown to a CSV file, with CCLI numbers and dates. A song counts after 10 seconds on the screens.
+
+### Bible formats
+
+| Format | Files |
+|---|---|
+| Zefania, OSIS, USFX, OpenSong | One XML file, with any ending |
+| USFM | One file for each book; choose them all at once |
+| MyBible | `.SQLite3` |
+| MySword | `.bbl.mybible` |
+| CSV | Book, chapter, verse and text in each row; also OpenLP's two files |
+
+Each of these can also be in a ZIP file. Locked modules and e-Sword files cannot be read.
+
+Before it saves, OpenShow shows the name, abbreviation, language and copyright it found, how many books and verses there are, and what is missing. If the abbreviation is taken, you can replace that Bible or keep both. To rename or remove a Bible later, point at it in the list.
+
+Import only translations your church may use.
 
 ## Move from and to EasyWorship
 
@@ -150,7 +185,7 @@ Themes, fonts, Bibles, and schedule items other than songs and media are not imp
 
 [CREDITS.md](assets/backgrounds/CREDITS.md) says what was changed in the video clips.
 
-**TB and TB2** are © Lembaga Alkitab Indonesia and are not included. For permission, write to info@alkitab.or.id.
+**TB and TB2** are © Lembaga Alkitab Indonesia and are not included. Import them from your church's own file. For permission, write to info@alkitab.or.id.
 **Kidung Jemaat and Nyanyikanlah Kidung Baru** are not included either, because no licence allows it. Import them from files your church may use.
 
 You need a licence, for example from CCLI, to show copyrighted songs to a congregation.
@@ -177,5 +212,5 @@ cargo run --release --bin seed -- eng-kjv2006_usfx.xml abc-folder/ assets/preset
 GitHub Actions tests every push to `main` and builds it for Linux and Windows. To release, raise `version` in `Cargo.toml` and push a tag with the same number:
 
 ```sh
-git tag v0.2.0 && git push origin v0.2.0
+git tag v0.3.0 && git push origin v0.3.0
 ```

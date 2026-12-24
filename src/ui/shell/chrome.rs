@@ -2,6 +2,7 @@
 //! bar, and what each command does.
 
 use super::*;
+use crate::app::Preferences;
 use gpui_kit::component::{GlobalState, TitleBar};
 
 /// Below this width the command bar shows only icons.
@@ -28,7 +29,7 @@ impl Jump {
     }
 }
 
-pub(super) fn menus(appearance: Appearance) -> Vec<Menu> {
+fn menus(appearance: Appearance, prefs: &Preferences) -> Vec<Menu> {
     use Command::*;
     let item = |command: Command| MenuItem::Action {
         name: command.label().into(),
@@ -38,6 +39,8 @@ pub(super) fn menus(appearance: Appearance) -> Vec<Menu> {
             FollowSystem => appearance == Appearance::System,
             LightMode => appearance == Appearance::Light,
             DarkMode => appearance == Appearance::Dark,
+            StudioMode => prefs.studio,
+            SongCredits => prefs.credits,
             _ => false,
         },
         disabled: false,
@@ -53,6 +56,7 @@ pub(super) fn menus(appearance: Appearance) -> Vec<Menu> {
         Menu::new(name).items(items)
     };
     let mut view = menu("View", &[
+        &[StudioMode],
         &[ShowSongs, ShowScriptures, ShowMedia, ShowPresentations, ShowThemes, ShowScreens],
     ]);
     view.items.push(MenuItem::separator());
@@ -64,7 +68,7 @@ pub(super) fn menus(appearance: Appearance) -> Vec<Menu> {
     vec![
         menu("File", &[
             &[NewSchedule, OpenSchedule, SaveSchedule, SaveScheduleAs],
-            &[ImportSongs, ImportMedia, ImportPresentation],
+            &[ImportSongs, ImportBible, ImportMedia, ImportPresentation],
             &[ExportSongs, UsageReport],
             &[Quit],
         ]),
@@ -77,7 +81,7 @@ pub(super) fn menus(appearance: Appearance) -> Vec<Menu> {
             &[GoLive],
             &[ClearText, Black, Logo],
             &[NextSlide, PreviousSlide, FirstSlide, LastSlide],
-            &[PauseClip],
+            &[PauseClip, SongCredits],
             &[Output, SwapScreens],
         ]),
         menu("Alerts", &[&[Alerts], &[LiveMessage, StageMessage, ChildNumber]]),
@@ -86,8 +90,9 @@ pub(super) fn menus(appearance: Appearance) -> Vec<Menu> {
 }
 
 /// Puts the menus in place; needed again when a tick in them moves.
-pub(super) fn load_menus(appearance: Appearance, cx: &mut App) {
-    let menus = menus(appearance).into_iter().map(Menu::owned).collect();
+pub(super) fn load_menus(prefs: &Preferences, cx: &mut App) {
+    let appearance = cx.try_global::<Appearance>().copied().unwrap_or_default();
+    let menus = menus(appearance, prefs).into_iter().map(Menu::owned).collect();
     GlobalState::global_mut(cx).set_app_menus(menus);
 }
 
@@ -107,32 +112,42 @@ impl Shell {
                     clip.update(cx, |clip, cx| clip.toggle_pause(cx));
                 }
             }
-            NextSlide => self.change(cx, |state| state.step(1)),
-            PreviousSlide => self.change(cx, |state| state.step(-1)),
+            SongCredits => {
+                self.remember(cx, |prefs| prefs.credits = !prefs.credits);
+                // The outputs have to hear of it, too.
+                self.change(cx, |_| {});
+                self.reload_menus(cx);
+            }
+            StudioMode => {
+                let studio = !self.state.read(cx).prefs.studio;
+                let saved = self.state.update(cx, |state, _| state.set_studio(studio));
+                self.report(saved, cx);
+                self.change(cx, |_| {});
+                self.reload_menus(cx);
+            }
+            NextSlide => self.change(cx, |state| state.step(true)),
+            PreviousSlide => self.change(cx, |state| state.step(false)),
             FirstSlide => self.change(cx, |state| state.go_to(0)),
-            LastSlide => self.change(cx, |state| {
-                let last = state.active().map_or(0, |cue| cue.item.slides.len());
-                state.go_to(last.saturating_sub(1));
-            }),
-            NextItem => self.change(cx, |state| state.step_item(1)),
-            PreviousItem => self.change(cx, |state| state.step_item(-1)),
+            LastSlide => self.change(cx, AppState::go_to_last),
+            NextItem => self.change(cx, |state| state.step_item(true)),
+            PreviousItem => self.change(cx, |state| state.step_item(false)),
             JumpVerse => self.start_jump('v'),
             JumpChorus => self.start_jump('c'),
             JumpBridge => self.start_jump('b'),
             NewSchedule => self.new_schedule(window, cx),
-            OpenSchedule => self.open_schedule(cx),
+            OpenSchedule => self.open_schedule(window, cx),
             SaveSchedule => match self.schedule_path.clone() {
                 Some(path) => self.write_schedule(path, cx),
                 None => self.save_schedule(cx),
             },
             SaveScheduleAs => self.save_schedule(cx),
             EditItem => {
-                if let Some(index) = self.state.read(cx).selected {
+                if let Some(index) = self.state.read(cx).selected() {
                     self.edit_entry(index, window, cx);
                 }
             }
             RemoveItem => {
-                if let Some(index) = self.state.read(cx).selected {
+                if let Some(index) = self.state.read(cx).selected() {
                     self.change(cx, |state| state.remove(index));
                 }
             }
@@ -140,12 +155,11 @@ impl Shell {
             LiveMessage => self.open_alerts(AlertTarget::Live, window, cx),
             StageMessage => self.open_alerts(AlertTarget::Stage, window, cx),
             ChildNumber => self.open_alerts(AlertTarget::Child, window, cx),
-            ShowSongs => self.tab = Tab::Songs,
-            ShowScriptures => self.tab = Tab::Scriptures,
-            ShowMedia => self.tab = Tab::Media,
-            ShowPresentations => self.tab = Tab::Presentations,
-            ShowThemes => self.tab = Tab::Themes,
-            ShowScreens => self.tab = Tab::Screens,
+            ShowSongs | ShowScriptures | ShowMedia | ShowPresentations | ShowThemes | ShowScreens => {
+                if let Some(tab) = Tab::shown_by(command) {
+                    self.show_tab(tab, cx);
+                }
+            }
             NewSong | NewPresentation => {
                 let deck = command == NewPresentation;
                 let target = if deck { Target::Presentation(None) } else { Target::Library };
@@ -153,7 +167,8 @@ impl Shell {
                 let slides = deck.then(Vec::new);
                 self.edit(Song::default(), slides, target, theme, window, cx);
             }
-            ImportSongs => self.import_songs(cx),
+            ImportSongs => self.import_songs(window, cx),
+            ImportBible => self.import_bible(window, cx),
             ImportMedia => self.import_files(Import::Media, window, cx),
             ImportPresentation => self.import_files(Import::Presentation, window, cx),
             ThemesFromFiles => self.import_files(Import::Themes, window, cx),
@@ -163,7 +178,10 @@ impl Shell {
             LightMode => self.set_appearance(Appearance::Light, window, cx),
             DarkMode => self.set_appearance(Appearance::Dark, window, cx),
             Shortcuts => self.open_shortcuts(window, cx),
-            Quit => window.remove_window(),
+            Quit => {
+                self.remember_layout(window, cx);
+                window.remove_window();
+            }
             // The editor's own; see `SongEditor` and `RichEditor`.
             SaveEdit | ZoomIn | ZoomOut | ZoomFit | ZoomFull | AddTextBox | AddPicture | AddShape | Duplicate | BringForward
             | SendBackward | SplitSlide | Indent | Outdent
@@ -240,10 +258,15 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         palette::apply(appearance, window.appearance(), cx);
-        load_menus(appearance, cx);
-        self.menu_bar.update(cx, |bar, cx| bar.reload(cx));
+        self.reload_menus(cx);
         let saved = self.state.read(cx).db.set_setting("appearance", &appearance);
         self.report(saved, cx);
+    }
+
+    fn reload_menus(&mut self, cx: &mut Context<Self>) {
+        let prefs = self.state.read(cx).prefs.clone();
+        load_menus(&prefs, cx);
+        self.menu_bar.update(cx, |bar, cx| bar.reload(cx));
     }
 
     fn open_shortcuts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -273,6 +296,7 @@ impl Shell {
             Some(Overlay::Alerts) => {
                 this.alert.update(cx, |alert, cx| alert.focus(window, cx));
             }
+            Some(Overlay::Bible(form)) => form.focus(window, cx),
             _ => {}
         });
         cx.notify();
@@ -356,6 +380,7 @@ impl Shell {
             .child(tool("save", "Save", Command::SaveSchedule, false))
             .child(divider())
             .child(tool("bell-ring", "Alerts", Command::Alerts, alerts))
+            .child(tool("columns-2", "Studio mode", Command::StudioMode, state.prefs.studio))
             .child(div().flex_1())
             .child(tool("image", "Logo", Command::Logo, screen == Screen::Logo))
             .child(tool("eraser", "Clear text", Command::ClearText, screen == Screen::Clear))
@@ -450,6 +475,8 @@ impl Shell {
             Overlay::Shortcuts { dialog, .. } => dialog.clone().into_any_element(),
             Overlay::Alerts => self.alerts_dialog(cx).into_any_element(),
             Overlay::NewSchedule => self.new_schedule_dialog(cx).into_any_element(),
+            Overlay::Bible(form) => self.bible_dialog(form, cx).into_any_element(),
+            Overlay::RemoveBible(bible) => self.remove_bible_dialog(bible, cx).into_any_element(),
         })
     }
 }

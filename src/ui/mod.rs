@@ -1,6 +1,7 @@
 //! The operator's interface.
 
 pub mod commands;
+pub mod files;
 pub mod font_picker;
 pub mod palette;
 pub mod shell;

@@ -32,6 +32,7 @@ fn main() -> Result<()> {
         if let Err(error) = backgrounds.and_then(|dir| state.add_backgrounds(&dir)) {
             eprintln!("the moving backgrounds are not available: {error:#}");
         }
+        let chosen = state.prefs.window;
         let state = cx.new(|_| state);
         // Leaves room for the title bar and the taskbar on small screens.
         // Wayland does not say which display is the primary one.
@@ -39,9 +40,21 @@ fn main() -> Result<()> {
         let screen = screen.map(|display| display.bounds().size);
         let screen = screen.unwrap_or(size(px(1600.0), px(1000.0)));
         let fitting = size(px(1440.0).min(screen.width * 0.9), px(900.0).min(screen.height * 0.85));
-        let bounds = Bounds::centered(None, fitting, cx);
+        // The screens may be smaller than the last time. The window opens on
+        // any of them, so the largest one sets the limit.
+        let largest = cx.displays().iter().fold(screen, |largest, display| {
+            largest.max(&display.bounds().size)
+        });
+        let size = chosen.map_or(fitting, |last| {
+            size(px(last.width.max(640.0)), px(last.height.max(480.0))).min(&largest)
+        });
+        let bounds = Bounds::centered(None, size, cx);
+        let bounds = match chosen {
+            Some(last) if last.maximized => WindowBounds::Maximized(bounds),
+            _ => WindowBounds::Windowed(bounds),
+        };
         let options = WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            window_bounds: Some(bounds),
             app_id: Some("openshow".into()),
             // Desktops that draw no frame of their own, such as GNOME, get ours.
             window_decorations: Some(WindowDecorations::Client),
@@ -49,12 +62,15 @@ fn main() -> Result<()> {
         };
         gpui_kit::open_window(options, cx, move |window, cx| {
             window.set_window_title("OpenShow");
-            // The output window must not outlive the operator's.
-            window.on_window_should_close(cx, |_, cx| {
+            let shell = cx.new(|cx| Shell::new(state, window, cx));
+            let closing = shell.clone();
+            window.on_window_should_close(cx, move |window, cx| {
+                closing.update(cx, |shell, cx| shell.remember_layout(window, cx));
+                // The output window must not outlive the operator's.
                 cx.quit();
                 true
             });
-            cx.new(|cx| Shell::new(state, window, cx))
+            shell
         })
         .detach_and_log_err(cx);
     });

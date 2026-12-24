@@ -6,10 +6,16 @@ pub mod settings;
 pub mod songs;
 
 use anyhow::{Context as _, Result};
-use rusqlite::Connection;
-use std::path::{Path, PathBuf};
+use rusqlite::{Connection, ErrorCode};
+use std::{
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 const SCHEMA_VERSION: i64 = 1;
+
+/// How long a change waits while another thread writes to the library.
+const WAIT_FOR_OTHERS: Duration = Duration::from_secs(5);
 
 const SCHEMA: &str = r#"
 CREATE TABLE song (
@@ -87,6 +93,37 @@ impl Database {
         let conn = Connection::open(path)
             .with_context(|| format!("cannot open database {}", path.display()))?;
         Self::prepare(conn)
+    }
+
+    /// Where the library is, unless it is only in memory.
+    pub fn path(&self) -> Option<PathBuf> {
+        self.conn.path().filter(|path| !path.is_empty()).map(PathBuf::from)
+    }
+
+    /// Opens a library that the window has open too, for long work on another
+    /// thread. The window can read on until the work is written at the end.
+    pub fn open_beside(path: &Path) -> Result<Self> {
+        let database = Self::open(path)?;
+        // 64 MB: with less room SQLite would lock the file half-way.
+        database.conn.execute_batch("PRAGMA cache_size = -65536;")?;
+        Ok(database)
+    }
+
+    /// Adds a line to the usage report. `false` means that the library is busy
+    /// with other work, such as saving a Bible. This never waits for that, as
+    /// the screens would stand still.
+    pub fn log_usage(&self, song: Option<i64>, title: &str, ccli: &str) -> Result<bool> {
+        self.conn.busy_timeout(Duration::ZERO)?;
+        let added = self.conn.execute(
+            "INSERT INTO usage_log (song_id, title, ccli) VALUES (?1, ?2, ?3)",
+            (song, title, ccli),
+        );
+        self.conn.busy_timeout(WAIT_FOR_OTHERS)?;
+        match added {
+            Ok(_) => Ok(true),
+            Err(error) if error.sqlite_error_code() == Some(ErrorCode::DatabaseBusy) => Ok(false),
+            Err(error) => Err(error.into()),
+        }
     }
 
     pub fn in_memory() -> Result<Self> {

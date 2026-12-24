@@ -1,5 +1,10 @@
 //! Application state: the schedule and what is being previewed and shown.
 
+mod place;
+mod preferences;
+
+pub use preferences::{Preferences, WindowSize};
+
 use crate::{
     backgrounds::CLIPS,
     db::{
@@ -13,6 +18,7 @@ use crate::{
 };
 use anyhow::{Context as _, Result};
 use gpui_kit::{App, AppContext as _, Context, Entity, Task};
+use place::Place;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
@@ -22,6 +28,10 @@ use std::{
 
 /// Longer sections are split so the text stays readable from the back row.
 const LINES_PER_SLIDE: usize = 6;
+
+/// How long a song is on the screen before the usage report counts it, so
+/// that passing over songs on the way to another one leaves no trace.
+const COUNTED_AFTER: Duration = Duration::from_secs(10);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -146,6 +156,28 @@ impl Item {
         }
     }
 
+    /// This entry with what comes back from the editor.
+    pub fn edited(&self, song: &Song, slides: &[Slide]) -> Self {
+        if self.kind == Kind::Presentation {
+            return Self::from_deck(&song.title, slides.to_vec(), &self.theme);
+        }
+        let mut item = Self::from_song(song, &self.theme);
+        // The credits of a song that is not in the library are only here, so
+        // the editor could not show them.
+        if self.song.is_none()
+            && let (Some(first), Some(old)) = (item.slides.first_mut(), self.slides.first())
+            && first.caption.is_empty()
+        {
+            first.caption = old.caption.clone();
+        }
+        item
+    }
+
+    /// Whether the editor can open it; pictures and videos have no words.
+    pub fn editable(&self) -> bool {
+        matches!(self.kind, Kind::Song | Kind::Presentation)
+    }
+
     /// The parts of a song for the editor, or `None` for anything else.
     /// Slides split from one part are joined again.
     pub fn sections(&self) -> Option<Vec<Section>> {
@@ -220,8 +252,9 @@ impl Cue {
         self.item.slides.get(self.slide)
     }
 
-    fn step(&mut self, delta: isize) -> bool {
-        match self.slide.checked_add_signed(delta) {
+    fn step(&mut self, forward: bool) -> bool {
+        let next = if forward { Some(self.slide + 1) } else { self.slide.checked_sub(1) };
+        match next {
             Some(slide) if slide < self.item.slides.len() => {
                 self.slide = slide;
                 true
@@ -268,6 +301,15 @@ struct Clock {
     _tick: Task<()>,
 }
 
+/// How long the live song has been on the screen.
+#[derive(Default)]
+struct Airing {
+    since: Option<Instant>,
+    counted: bool,
+    /// Looks again once the song has been there for long enough.
+    timer: Option<Task<()>>,
+}
+
 #[derive(Default, Serialize, Deserialize)]
 struct ScheduleFile {
     version: u32,
@@ -277,11 +319,16 @@ struct ScheduleFile {
 pub struct AppState {
     pub db: Database,
     pub schedule: Vec<Item>,
-    pub selected: Option<usize>,
+    /// In Studio mode the entry in Preview, in Live mode the one on the screen.
+    selected: Place,
+    /// What is prepared. In Live mode only things from the library are.
     pub preview: Option<Cue>,
     pub live: Option<Cue>,
+    live_at: Place,
     /// Whether the arrow keys move the live slides rather than the preview.
+    /// Only Studio mode has a choice.
     pub on_live: bool,
+    pub prefs: Preferences,
     pub screen: Screen,
     pub themes: Vec<Theme>,
     pub theme: usize,
@@ -298,12 +345,14 @@ pub struct AppState {
     pub screens: BTreeMap<String, ScreenSetup>,
     pub logo: Option<PathBuf>,
     clock: Option<Clock>,
+    airing: Airing,
 }
 
 impl AppState {
     /// Starts, keeps or stops whatever moves on the live slide. Going through a
     /// song over the same moving background must not restart it.
     pub fn sync_live(&mut self, cx: &mut Context<Self>) {
+        self.watch_song(cx);
         let mut wanted: Vec<(Media, bool)> = Vec::new();
         if let (Screen::Show | Screen::Clear, Some(cue)) = (self.screen, &self.live) {
             let overrides = self.screens.values().filter(|setup| setup.role == Role::Audience);
@@ -366,6 +415,40 @@ impl AppState {
         }
     }
 
+    fn watch_song(&mut self, cx: &mut Context<Self>) {
+        self.airing.timer = self.count_song(Instant::now()).map(|left| {
+            cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(left).await;
+                let _ = this.update(cx, |this, cx| this.watch_song(cx));
+            })
+        });
+    }
+
+    /// Records the live song for the usage report once it was on the screen
+    /// for long enough. Returns how long that still takes.
+    fn count_song(&mut self, now: Instant) -> Option<Duration> {
+        let song = self.live.as_ref().map(|cue| &cue.item).filter(|item| item.kind == Kind::Song);
+        // Whoever prepares the next song behind a black screen sings nothing.
+        let shown = matches!(self.screen, Screen::Show | Screen::Clear);
+        let Some(song) = song.filter(|_| shown && !self.airing.counted) else {
+            self.airing.since = None;
+            return None;
+        };
+        let since = *self.airing.since.get_or_insert(now);
+        let left = COUNTED_AFTER.saturating_sub(now.saturating_duration_since(since));
+        if !left.is_zero() {
+            return Some(left);
+        }
+        match self.db.log_usage(song.song, &song.title, &song.ccli) {
+            Ok(true) => {}
+            Ok(false) => return Some(Duration::from_secs(1)),
+            // A failed log entry must never stop the service.
+            Err(error) => eprintln!("cannot record song usage: {error}"),
+        }
+        self.airing.counted = true;
+        None
+    }
+
     pub fn player(&self, media: &Media, looping: bool, cx: &App) -> Option<&Entity<Player>> {
         self.players.iter().find(|player| {
             let player = player.read(cx);
@@ -386,11 +469,22 @@ impl AppState {
 
     /// The live slide with its countdown at the current time.
     pub fn live_slide(&self) -> Option<Slide> {
-        let slide = self.live.as_ref()?.current()?;
+        let cue = self.live.as_ref()?;
+        let slide = self.shown(&cue.item, cue.current()?);
         Some(match (slide.countdown, self.clock_seconds()) {
             (Some(_), Some(seconds)) => slide.at_clock(seconds),
-            _ => slide.clone(),
+            _ => slide,
         })
+    }
+
+    /// A slide as the congregation sees it: the credits of a song only when
+    /// they are switched on. The reference of a Bible verse always stays.
+    pub fn shown(&self, item: &Item, slide: &Slide) -> Slide {
+        let mut slide = slide.clone();
+        if item.kind == Kind::Song && !self.prefs.credits {
+            slide.caption.clear();
+        }
+        slide
     }
 
     /// The look of an item on one screen. Pictures and imported slides bring
@@ -414,6 +508,18 @@ impl AppState {
         self.theme = self.db.setting("theme")?.unwrap_or(0).min(self.themes.len() - 1);
         self.screens = self.db.setting("screens")?.unwrap_or_default();
         self.logo = self.db.setting::<Option<PathBuf>>("logo")?.flatten();
+        // Forgetting the size of a panel is no reason to report a problem.
+        self.prefs = self.db.setting("preferences").ok().flatten().unwrap_or_default();
+        Ok(())
+    }
+
+    /// Changes how the window is left for the next start.
+    pub fn remember(&mut self, change: impl FnOnce(&mut Preferences)) -> Result<()> {
+        let before = self.prefs.clone();
+        change(&mut self.prefs);
+        if self.prefs != before {
+            self.db.set_setting("preferences", &self.prefs)?;
+        }
         Ok(())
     }
 
@@ -491,10 +597,12 @@ impl AppState {
         Self {
             db,
             schedule: Vec::new(),
-            selected: None,
+            selected: Place::default(),
             preview: None,
             live: None,
+            live_at: Place::default(),
             on_live: false,
+            prefs: Preferences::default(),
             screen: Screen::default(),
             themes: Theme::presets(),
             theme: 0,
@@ -505,6 +613,7 @@ impl AppState {
             screens: BTreeMap::new(),
             logo: None,
             clock: None,
+            airing: Airing::default(),
         }
     }
 
@@ -525,27 +634,51 @@ impl AppState {
         Ok(Item::from_scripture(reference, &passages, self.current_theme()))
     }
 
+    /// Adds an item at the end. In Live mode the screen stays as it is.
     pub fn add(&mut self, item: Item) {
         self.schedule.push(item);
-        self.select(self.schedule.len() - 1);
-    }
-
-    pub fn select(&mut self, index: usize) {
-        if let Some(item) = self.schedule.get(index) {
-            self.selected = Some(index);
-            self.preview = Some(Cue { item: item.clone(), slide: 0 });
-            self.on_live = false;
+        if self.prefs.studio {
+            self.select(self.schedule.len() - 1);
         }
     }
 
-    /// Selects the item after or before the selected one, if there is any.
-    pub fn step_item(&mut self, delta: isize) {
-        let next = match self.selected {
-            Some(selected) => selected.checked_add_signed(delta),
-            None if delta < 0 => self.schedule.len().checked_sub(1),
-            None => Some(0),
-        };
-        if let Some(next) = next {
+    pub fn selected(&self) -> Option<usize> {
+        self.selected.entry()
+    }
+
+    /// Chooses an entry: Live mode shows it, Studio mode prepares it.
+    pub fn select(&mut self, index: usize) {
+        let Some(item) = self.schedule.get(index).cloned() else { return };
+        self.selected = Place::at(index);
+        if self.prefs.studio {
+            self.preview = Some(Cue { item, slide: 0 });
+            self.on_live = false;
+            return;
+        }
+        if self.live.is_some() && self.live_at == Place::at(index) {
+            self.refresh_live();
+        } else {
+            self.put_live(Cue { item, slide: 0 });
+        }
+    }
+
+    /// Shows what was edited in the live entry since, on the same slide.
+    pub fn refresh_live(&mut self) {
+        let entry = self.live_at.entry().and_then(|index| self.schedule.get(index));
+        if let (Some(item), Some(live)) = (entry, &mut self.live) {
+            live.slide = live.slide.min(item.slides.len().saturating_sub(1));
+            live.item = item.clone();
+        }
+    }
+
+    /// The entry that is on the screen, if it is in the schedule.
+    pub fn live_entry(&self) -> Option<usize> {
+        self.live.as_ref().and(self.live_at.entry())
+    }
+
+    /// Selects the entry after or before the selected one, if there is any.
+    pub fn step_item(&mut self, forward: bool) {
+        if let Some(next) = self.selected.neighbour(forward) {
             self.select(next);
         }
     }
@@ -553,11 +686,8 @@ impl AppState {
     pub fn remove(&mut self, index: usize) {
         if index < self.schedule.len() {
             self.schedule.remove(index);
-            self.selected = match self.selected {
-                Some(at) if at == index => None,
-                Some(at) if at > index => Some(at - 1),
-                other => other,
-            };
+            self.selected.removed(index);
+            self.live_at.removed(index);
         }
     }
 
@@ -565,46 +695,104 @@ impl AppState {
         if from < self.schedule.len() && to < self.schedule.len() && from != to {
             let item = self.schedule.remove(from);
             self.schedule.insert(to, item);
-            self.selected = Some(to);
+            self.selected.moved(from, to);
+            self.live_at.moved(from, to);
         }
     }
 
+    /// Prepares something from the library.
     pub fn show(&mut self, item: Item) {
-        self.selected = None;
         self.preview = Some(Cue { item, slide: 0 });
-        self.on_live = false;
+        if self.prefs.studio {
+            self.selected = self.selected.leave();
+            self.on_live = false;
+        }
     }
 
+    /// Shows what was prepared.
     pub fn go_live(&mut self) {
-        let Some(cue) = self.preview.clone() else { return };
-        let same_song = self.live.as_ref().is_some_and(|live| live.item == cue.item);
-        if cue.item.kind == Kind::Song && !same_song {
-            // A failed log entry must never stop the service.
-            if let Err(error) = self.db.conn.execute(
-                "INSERT INTO usage_log (song_id, title, ccli) VALUES (?1, ?2, ?3)",
-                (cue.item.song, &cue.item.title, &cue.item.ccli),
-            ) {
-                eprintln!("cannot record song usage: {error}");
-            }
+        if self.prefs.studio {
+            let Some(cue) = self.preview.clone() else { return };
+            self.screen = Screen::Show;
+            self.put_live(cue);
+        } else if let Some(cue) = self.preview.take() {
+            self.selected = self.selected.leave();
+            self.put_live(cue);
+        }
+    }
+
+    fn put_live(&mut self, cue: Cue) {
+        if self.live.as_ref().is_none_or(|live| live.item != cue.item) {
+            self.airing = Airing::default();
         }
         self.live = Some(cue);
+        self.live_at = self.selected;
         self.on_live = true;
-        self.screen = Screen::Show;
+        // A black screen or the logo stays until the operator takes it away.
+        if self.screen == Screen::Clear {
+            self.screen = Screen::Show;
+        }
         // Showing a countdown again starts it again.
         self.clock = None;
     }
 
-    /// The item the arrow keys move through: whichever was used last.
-    pub fn active(&mut self) -> Option<&mut Cue> {
-        match self.on_live {
-            true => self.live.as_mut().or(self.preview.as_mut()),
-            false => self.preview.as_mut().or(self.live.as_mut()),
-        }
+    /// Whether the live entry looks different in the schedule by now, because
+    /// it was edited or got another theme.
+    pub fn live_changed(&self) -> bool {
+        let entry = self.live_entry().and_then(|index| self.schedule.get(index));
+        entry.zip(self.live.as_ref()).is_some_and(|(entry, live)| *entry != live.item)
     }
 
-    pub fn step(&mut self, delta: isize) {
-        if let Some(cue) = self.active() {
-            cue.step(delta);
+    /// Changes between the modes, and never what is on the screen.
+    pub fn set_studio(&mut self, studio: bool) -> Result<()> {
+        if studio && !self.prefs.studio {
+            if self.preview.is_some() {
+                self.selected = self.selected.leave();
+            } else {
+                self.preview = self.live.clone();
+            }
+        } else if !studio && self.prefs.studio {
+            // What came from the library stays within reach.
+            if self.selected().is_some() {
+                self.preview = None;
+            }
+            self.selected = match (&self.live, self.selected()) {
+                (Some(_), _) => self.live_at,
+                // Nothing is on the screen yet, so this one is still to come.
+                (None, Some(next)) => Place::before(next),
+                (None, None) => self.selected,
+            };
+            self.on_live = true;
+        }
+        self.remember(|prefs| prefs.studio = studio)
+    }
+
+    /// Whether the arrow keys move through what is on the screen.
+    pub fn drives_live(&self) -> bool {
+        !self.prefs.studio
+            || (self.live.is_some() && (self.on_live || self.preview.is_none()))
+    }
+
+    /// The item the arrow keys move through. Studio mode has two of them and
+    /// takes whichever was used last.
+    pub fn active(&mut self) -> Option<&mut Cue> {
+        if self.drives_live() { self.live.as_mut() } else { self.preview.as_mut() }
+    }
+
+    /// Goes to the next slide or the one before. At either end of an item it
+    /// goes on to its neighbour in the schedule.
+    pub fn step(&mut self, forward: bool) {
+        if self.active().is_some_and(|cue| cue.step(forward)) {
+            return;
+        }
+        let on_live = self.prefs.studio && self.drives_live();
+        let place = if on_live { self.live_at } else { self.selected };
+        let next = place.neighbour(forward).filter(|next| *next < self.schedule.len());
+        if let Some(next) = next {
+            self.select(next);
+            if !forward {
+                self.go_to_last();
+            }
         }
     }
 
@@ -612,6 +800,12 @@ impl AppState {
     pub fn go_to(&mut self, slide: usize) {
         if let Some(cue) = self.active().filter(|cue| slide < cue.item.slides.len()) {
             cue.slide = slide;
+        }
+    }
+
+    pub fn go_to_last(&mut self) {
+        if let Some(cue) = self.active() {
+            cue.slide = cue.item.slides.len().saturating_sub(1);
         }
     }
 
@@ -631,10 +825,17 @@ impl AppState {
         let file: ScheduleFile =
             serde_json::from_slice(&bytes).context("this is not an OpenShow schedule")?;
         anyhow::ensure!(file.version == 1, "schedule version {} is not supported", file.version);
-        self.schedule = file.items;
-        self.selected = None;
         self.preview = None;
+        self.replace_schedule(file.items);
         Ok(())
+    }
+
+    /// Starts at the top of another schedule. What is live stays until
+    /// something else is selected.
+    pub fn replace_schedule(&mut self, items: Vec<Item>) {
+        self.schedule = items;
+        self.selected = Place::default();
+        self.live_at = Place::default();
     }
 }
 
@@ -688,48 +889,280 @@ mod tests {
         assert!(state.scripture_item(missing, &bibles).unwrap().is_none());
     }
 
-    #[test]
-    fn preview_changes_do_not_reach_the_live_screen() {
+    /// Songs "1", "2" and so on, each with four slides.
+    fn service(songs: usize, studio: bool) -> AppState {
         let mut state = state();
-        state.add(Item::from_song(&song(), &Theme::default()));
-        state.go_live();
-        state.step(1);
-        assert_eq!(state.live.as_ref().unwrap().slide, 1);
-        assert_eq!(state.preview.as_ref().unwrap().slide, 0);
-        state.step(-5);
-        assert_eq!(state.live.as_ref().unwrap().slide, 1);
-        state.toggle_screen(Screen::Black);
-        assert_eq!(state.screen, Screen::Black);
-        state.toggle_screen(Screen::Black);
-        assert_eq!(state.screen, Screen::Show);
-        let logged: i64 =
-            state.db.conn.query_row("SELECT count(*) FROM usage_log", [], |r| r.get(0)).unwrap();
-        assert_eq!(logged, 1);
+        state.prefs.studio = studio;
+        for number in 1..=songs {
+            let song = Song { title: number.to_string(), ..song() };
+            state.add(Item::from_song(&song, &Theme::default()));
+        }
+        state
+    }
+
+    fn at(cue: &Option<Cue>) -> Option<(&str, usize)> {
+        cue.as_ref().map(|cue| (cue.item.title.as_str(), cue.slide))
+    }
+
+    fn usage(state: &AppState) -> i64 {
+        state.db.conn.query_row("SELECT count(*) FROM usage_log", [], |r| r.get(0)).unwrap()
     }
 
     #[test]
-    fn the_arrow_keys_follow_what_was_used_last() {
-        let mut state = state();
-        for _ in 0..2 {
-            state.add(Item::from_song(&song(), &Theme::default()));
+    fn live_mode_is_the_standard_and_shows_what_is_selected() {
+        let mut state = service(3, state().prefs.studio);
+        // Building the schedule shows nothing yet.
+        assert_eq!((at(&state.live), state.selected()), (None, None));
+        state.select(1);
+        assert_eq!((at(&state.live), state.selected()), (Some(("2", 0)), Some(1)));
+        state.step_item(true);
+        assert_eq!(at(&state.live), Some(("3", 0)));
+        state.step_item(true);
+        assert_eq!(at(&state.live), Some(("3", 0)));
+        state.step_item(false);
+        assert_eq!((at(&state.live), at(&state.preview)), (Some(("2", 0)), None));
+    }
+
+    #[test]
+    fn slides_run_on_into_the_neighbouring_items() {
+        let mut state = service(2, false);
+        // The first key of the service starts at the top, not at the end.
+        state.step(false);
+        assert_eq!(at(&state.live), None);
+        let mut seen = Vec::new();
+        for _ in 0..9 {
+            state.step(true);
+            let (title, slide) = at(&state.live).unwrap();
+            seen.push(format!("{title}.{slide}"));
         }
+        // It stays on the very last slide.
+        assert_eq!(seen, ["1.0", "1.1", "1.2", "1.3", "2.0", "2.1", "2.2", "2.3", "2.3"]);
+        state.go_to(0);
+        state.step(false);
+        assert_eq!((at(&state.live), state.selected()), (Some(("1", 3)), Some(0)));
+        state.go_to(0);
+        state.step(false);
+        assert_eq!(at(&state.live), Some(("1", 0)));
+    }
+
+    #[test]
+    fn only_selecting_changes_the_live_screen() {
+        let mut state = service(3, false);
+        state.select(1);
+        state.step(true);
+        let live = state.live.clone();
+        state.add(Item::from_song(&song(), &Theme::default()));
+        state.show(Item::from_song(&song(), &Theme::default()));
+        state.schedule[1].title = "Edited".into();
+        state.reorder(0, 2);
+        assert_eq!((state.live.clone(), state.selected()), (live.clone(), Some(0)));
+        // Saved edits wait until the item is selected again; the slide stays.
+        assert!(state.live_changed());
+        state.select(0);
+        assert_eq!(at(&state.live), Some(("Edited", 1)));
+        assert!(!state.live_changed());
+        // Once its entry is gone, the item is followed by whatever took its place.
+        state.remove(0);
+        assert_eq!((at(&state.live), state.selected()), (Some(("Edited", 1)), None));
+        state.go_to_last();
+        state.step(true);
+        assert_eq!((at(&state.live), state.selected()), (Some(("3", 0)), Some(0)));
+        // Opening another schedule changes nothing, and it starts at its top.
+        let live = state.live.clone();
+        state.replace_schedule(service(2, false).schedule);
+        assert_eq!((state.live.clone(), state.selected()), (live, None));
+        state.step_item(true);
+        assert_eq!(at(&state.live), Some(("1", 0)));
+    }
+
+    #[test]
+    fn a_shorter_edit_does_not_leave_the_screen_empty() {
+        let mut state = service(1, false);
+        state.select(0);
+        state.go_to(3);
+        state.schedule[0].slides.truncate(2);
+        state.select(0);
+        assert_eq!(at(&state.live), Some(("1", 1)));
+    }
+
+    #[test]
+    fn black_and_logo_stay_while_the_next_item_is_prepared() {
+        let mut state = service(2, false);
+        for screen in [Screen::Black, Screen::Logo] {
+            state.screen = screen;
+            state.select(0);
+            state.step_item(true);
+            state.step(true);
+            assert_eq!((state.screen, at(&state.live)), (screen, Some(("2", 1))));
+        }
+        // Cleared text belongs to the item it was cleared from.
+        state.screen = Screen::Clear;
+        state.step(true);
+        assert_eq!(state.screen, Screen::Clear);
+        state.select(0);
+        assert_eq!(state.screen, Screen::Show);
+    }
+
+    #[test]
+    fn a_library_item_goes_live_between_two_entries() {
+        let mut state = service(2, false);
+        state.select(0);
+        let extra = Song { title: "Extra".into(), ..song() };
+        state.show(Item::from_song(&extra, &Theme::default()));
+        assert_eq!((at(&state.live), at(&state.preview)), (Some(("1", 0)), Some(("Extra", 0))));
+        state.go_live();
+        assert_eq!((at(&state.live), state.selected()), (Some(("Extra", 0)), None));
+        // The key for it does nothing the second time.
+        state.step(true);
+        state.go_live();
+        assert_eq!((at(&state.live), at(&state.preview)), (Some(("Extra", 1)), None));
+        state.go_to(0);
+        state.step(false);
+        assert_eq!(at(&state.live), Some(("1", 3)));
+        state.show(Item::from_song(&extra, &Theme::default()));
+        state.go_live();
+        state.step_item(true);
+        assert_eq!(at(&state.live), Some(("2", 0)));
+    }
+
+    #[test]
+    fn studio_mode_prepares_before_it_shows() {
+        let mut state = service(3, true);
         state.select(0);
         state.go_live();
-        // Choosing the next item prepares it without touching the live one.
-        state.step_item(1);
-        state.step(1);
-        let slides = |state: &AppState| {
-            (state.preview.as_ref().unwrap().slide, state.live.as_ref().unwrap().slide)
-        };
-        assert_eq!((state.selected, slides(&state)), (Some(1), (1, 0)));
-        state.step_item(1);
-        assert_eq!(state.selected, Some(1));
+        state.step(true);
+        assert_eq!((at(&state.preview), at(&state.live)), (Some(("1", 0)), Some(("1", 1))));
+        // Choosing the next item prepares it without touching the live one,
+        // and the arrow keys then move through that.
+        state.step_item(true);
+        state.step(true);
+        assert_eq!((at(&state.preview), at(&state.live)), (Some(("2", 1)), Some(("1", 1))));
+        state.go_to_last();
+        state.step(true);
+        assert_eq!((at(&state.preview), at(&state.live)), (Some(("3", 0)), Some(("1", 1))));
+        // Past the last live slide, only Preview moves on.
         state.on_live = true;
-        state.go_to(1);
-        state.go_to(99);
-        assert_eq!(slides(&state), (1, 1));
-        state.step_item(-1);
-        assert_eq!((state.selected, state.on_live), (Some(0), false));
+        state.go_to(3);
+        state.step(true);
+        assert_eq!((at(&state.preview), at(&state.live)), (Some(("2", 0)), Some(("1", 3))));
+        assert!(!state.drives_live());
+        state.screen = Screen::Black;
+        state.go_live();
+        assert_eq!((state.screen, at(&state.live)), (Screen::Show, Some(("2", 0))));
+        state.toggle_screen(Screen::Black);
+        state.toggle_screen(Screen::Black);
+        assert_eq!(state.screen, Screen::Show);
+    }
+
+    #[test]
+    fn changing_the_mode_never_changes_the_screen() {
+        let mut state = service(3, true);
+        state.select(0);
+        state.go_live();
+        state.step(true);
+        state.select(2);
+        let live = state.live.clone();
+        state.set_studio(false).unwrap();
+        assert_eq!((state.live.clone(), state.selected()), (live.clone(), Some(0)));
+        assert_eq!(at(&state.preview), None);
+        state.set_studio(true).unwrap();
+        assert_eq!((state.live.clone(), state.preview.clone()), (live.clone(), live.clone()));
+        // Something from the library stays prepared across the change.
+        state.show(Item::from_song(&song(), &Theme::default()));
+        state.set_studio(false).unwrap();
+        assert_eq!((state.live.clone(), at(&state.preview)), (live.clone(), Some(("Sample", 0))));
+        state.set_studio(true).unwrap();
+        assert_eq!((state.live.clone(), at(&state.preview)), (live, Some(("Sample", 0))));
+        assert_eq!(state.selected(), None);
+
+        // With nothing on the screen, the prepared item is the first to come.
+        let mut state = service(3, true);
+        state.select(1);
+        state.set_studio(false).unwrap();
+        assert_eq!(at(&state.live), None);
+        state.step(true);
+        assert_eq!(at(&state.live), Some(("2", 0)));
+    }
+
+    #[test]
+    fn songs_count_after_a_while_on_the_screen() {
+        let mut state = service(2, false);
+        let start = Instant::now();
+        let after = |seconds| start + Duration::from_secs(seconds);
+        assert_eq!(state.count_song(start), None);
+        state.select(0);
+        assert_eq!(state.count_song(start), Some(COUNTED_AFTER));
+        // Going on to the second song before that starts over.
+        assert_eq!(state.count_song(after(9)), Some(Duration::from_secs(1)));
+        state.select(1);
+        assert_eq!(state.count_song(after(9)), Some(COUNTED_AFTER));
+        state.step(true);
+        assert_eq!((state.count_song(after(19)), usage(&state)), (None, 1));
+        // Once is enough, also after an edit.
+        state.schedule[1].title = "Edited".into();
+        state.select(1);
+        assert_eq!((state.count_song(after(60)), usage(&state)), (None, 1));
+        // Behind a black screen the time stands still.
+        state.screen = Screen::Black;
+        state.select(0);
+        assert_eq!((state.count_song(after(99)), usage(&state)), (None, 1));
+        state.screen = Screen::Show;
+        assert_eq!(state.count_song(after(100)), Some(COUNTED_AFTER));
+        assert_eq!((state.count_song(after(110)), usage(&state)), (None, 2));
+        let title: String = state
+            .db
+            .conn
+            .query_row("SELECT title FROM usage_log ORDER BY id DESC", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(title, "1");
+    }
+
+    #[test]
+    fn credits_of_songs_can_be_hidden_but_not_references() {
+        let mut state = state();
+        let song = Song { author: "Someone".into(), copyright: "© 1990".into(), ..song() };
+        let song = Item::from_song(&song, &Theme::default());
+        let verse = Verse { book: 43, chapter: 3, verse: 16, text: "Text".into() };
+        let reference = Reference { book: 43, chapter: 3, verses: None };
+        let passage = [(Bible { abbreviation: "KJV".into(), ..Bible::default() }, vec![verse])];
+        let verse = Item::from_scripture(reference, &passage, &Theme::default()).unwrap();
+        let caption = |state: &AppState, item: &Item| state.shown(item, &item.slides[0]).caption;
+        assert_eq!(caption(&state, &song), "");
+        assert_eq!(caption(&state, &verse), "John 3:16  (KJV)");
+        state.remember(|prefs| prefs.credits = true).unwrap();
+        assert_eq!(caption(&state, &song), "Someone  ·  © 1990");
+        state.add(song);
+        state.select(0);
+        assert_eq!(state.live_slide().unwrap().caption, "Someone  ·  © 1990");
+    }
+
+    #[test]
+    fn editing_keeps_credits_the_editor_cannot_show() {
+        let mut item = Item::from_song(&song(), &Theme::default());
+        item.slides[0].caption = "KJ 109".into();
+        let sections = item.sections().unwrap();
+        let edited = Song { title: "New".into(), sections, ..Song::default() };
+        let after = item.edited(&edited, &[]);
+        assert_eq!((after.title.as_str(), after.slides[0].caption.as_str()), ("New", "KJ 109"));
+        // Those of a library song are in the editor and may be taken away.
+        item.song = Some(7);
+        assert_eq!(item.edited(&edited, &[]).slides[0].caption, "");
+    }
+
+    #[test]
+    fn preferences_survive_a_restart() {
+        let mut state = state();
+        state.set_studio(true).unwrap();
+        state.remember(|prefs| prefs.folder = Some("/srv/church".into())).unwrap();
+        let expected = state.prefs.clone();
+        let mut next = AppState::new(state.db);
+        next.load_settings().unwrap();
+        assert_eq!(next.prefs, expected);
+        // Values of another version neither fail nor get in the way.
+        let other = serde_json::json!({"studio": true, "new": 1});
+        next.db.set_setting("preferences", &other).unwrap();
+        next.load_settings().unwrap();
+        assert_eq!(next.prefs, Preferences { studio: true, ..Preferences::default() });
     }
 
     #[test]
@@ -745,7 +1178,7 @@ mod tests {
     fn theme_changes_reach_the_schedule_but_not_the_live_screen() {
         let mut state = state();
         state.add(Item::from_song(&song(), &state.themes[0].clone()));
-        state.go_live();
+        state.select(0);
         let setup = ScreenSetup { role: Role::Audience, theme: Some("Dusk".into()) };
         state.screens.insert("projector".into(), setup);
         let edited = Theme { name: "Ember".into(), size: 60.0, ..state.themes[0].clone() };
