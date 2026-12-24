@@ -1,0 +1,11 @@
+//! OpenShow: worship presentation software.
+
+pub mod app;
+pub mod db;
+pub mod import;
+pub mod media;
+pub mod motion;
+pub mod output;
+pub mod slide;
+pub mod text;
+pub mod ui;

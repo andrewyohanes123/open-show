@@ -1,0 +1,39 @@
+[package]
+name = "openshow"
+version = "0.1.0"
+edition = "2024"
+description = "Worship presentation software"
+repository = "https://github.com/andrewyohanes123/open-show"
+publish = false
+default-run = "openshow"
+
+[dependencies]
+gpui-kit = "1.1"
+rusqlite = { version = "0.44", features = ["bundled", "collation", "serialize"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+quick-xml = "0.38"
+zip = { version = "4", default-features = false, features = ["deflate"] }
+ureq = "3"
+gstreamer = "0.25"
+gstreamer-app = "0.25"
+gstreamer-video = "0.25"
+image = { version = "0.25", default-features = false, features = ["png"] }
+smallvec = "1"
+uuid = { version = "1", features = ["v4", "v5"] }
+jiff = "0.2"
+hayro = "0.10"
+anyhow = "1"
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+opt-level = 2
+debug = false
+
+[profile.release]
+strip = true
+
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1"

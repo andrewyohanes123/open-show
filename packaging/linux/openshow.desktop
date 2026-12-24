@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=OpenShow
+GenericName=Worship presentation
+Comment=Show songs, scripture and media on the church screens
+Comment[id]=Tampilkan lagu, ayat, dan media di layar gereja
+Exec=openshow
+Icon=openshow
+Terminal=false
+Categories=Office;Presentation;
+Keywords=church;worship;lyrics;bible;gereja;lagu;alkitab;
+StartupWMClass=openshow

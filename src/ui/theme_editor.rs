@@ -1,0 +1,181 @@
+//! Controls for the selected theme, shown beside the list of themes.
+
+use super::{
+    font_picker::{FontEvent, Fonts, font_picker, fonts},
+    palette::PALETTE,
+    widgets::*,
+};
+use crate::{motion::Motion, slide::Theme};
+use gpui_kit::{
+    component::{
+        color_picker::{ColorPicker, ColorPickerEvent, ColorPickerState},
+        input::{Input, InputEvent, InputState},
+    },
+    prelude::*,
+    *,
+};
+
+/// The theme after a change made by the operator.
+pub struct ThemeChanged(pub Theme);
+
+pub struct ThemeEditor {
+    theme: Theme,
+    name: Entity<InputState>,
+    font: Entity<Fonts>,
+    /// Text, top and bottom of the background.
+    colors: [Entity<ColorPickerState>; 3],
+    _subscriptions: Vec<Subscription>,
+}
+
+impl EventEmitter<ThemeChanged> for ThemeEditor {}
+
+fn to_rgb(color: Hsla) -> u32 {
+    let color = Rgba::from(color);
+    let channel = |value: f32| (value.clamp(0.0, 1.0) * 255.0).round() as u32;
+    channel(color.r) << 16 | channel(color.g) << 8 | channel(color.b)
+}
+
+impl ThemeEditor {
+    pub fn new(theme: Theme, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let name = cx.new(|cx| InputState::new(window, cx).default_value(theme.name.clone()));
+        let font = fonts(&theme.family, window, cx);
+        let values = [theme.color, theme.background.0, theme.background.1];
+        let colors = values.map(|value| {
+            cx.new(|cx| ColorPickerState::new(window, cx).default_value(rgb(value)))
+        });
+        let mut subscriptions = vec![
+            // Renaming on every letter would leave half-typed names behind.
+            cx.subscribe(&name, |this, name, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Blur | InputEvent::PressEnter { .. }) {
+                    let value = name.read(cx).value().to_string();
+                    if value != this.theme.name {
+                        this.change(cx, |theme| theme.name = value);
+                    }
+                }
+            }),
+            cx.subscribe(&font, |this, _, event: &FontEvent, cx| {
+                let FontEvent::Confirm(family) = event;
+                if let Some(family) = family.clone() {
+                    this.change(cx, |theme| theme.family = family.to_string());
+                }
+            }),
+        ];
+        for (index, color) in colors.iter().enumerate() {
+            subscriptions.push(cx.subscribe(color, move |this, _, event, cx| {
+                if let ColorPickerEvent::Change(Some(color)) = event {
+                    let color = to_rgb(*color);
+                    this.change(cx, |theme| match index {
+                        0 => theme.color = color,
+                        1 => theme.background.0 = color,
+                        _ => theme.background.1 = color,
+                    });
+                }
+            }));
+        }
+        Self { theme, name, font, colors, _subscriptions: subscriptions }
+    }
+
+    fn change(&mut self, cx: &mut Context<Self>, change: impl FnOnce(&mut Theme)) {
+        change(&mut self.theme);
+        cx.emit(ThemeChanged(self.theme.clone()));
+        cx.notify();
+    }
+
+    /// Follows a change made elsewhere, such as a name adjusted to stay unique.
+    pub fn set_theme(&mut self, theme: Theme, window: &mut Window, cx: &mut Context<Self>) {
+        if theme == self.theme {
+            return;
+        }
+        self.name.update(cx, |name, cx| name.set_value(theme.name.clone(), window, cx));
+        self.font.update(cx, |font, cx| {
+            font.set_selected_value(&theme.family.clone().into(), window, cx)
+        });
+        let values = [theme.color, theme.background.0, theme.background.1];
+        for (picker, value) in self.colors.iter().zip(values) {
+            picker.update(cx, |picker, cx| picker.set_value(rgb(value), window, cx));
+        }
+        self.theme = theme;
+        cx.notify();
+    }
+}
+
+impl Render for ThemeEditor {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let line = |label: &'static str| {
+            div()
+                .flex()
+                .items_center()
+                .gap_1()
+                .h_9()
+                .text_sm()
+                .child(div().w(px(88.0)).flex_none().text_color(rgb(PALETTE.muted)).child(label))
+        };
+        let step = |id: &'static str, label, change: fn(&mut Theme)| {
+            button(id, None, label, false)
+                .on_click(cx.listener(move |this, _, _, cx| this.change(cx, change)))
+        };
+        let theme = &self.theme;
+        let still = theme.motion.is_none() && theme.media.is_none();
+        div()
+            .id("theme-editor")
+            .w(px(372.0))
+            .h_full()
+            .flex_none()
+            .px_3()
+            .pb_3()
+            .overflow_y_scroll()
+            .border_l_1()
+            .border_color(rgb(PALETTE.line))
+            .child(line("Name").child(div().flex_1().child(Input::new(&self.name))))
+            .child(line("Font").child(font_picker(&self.font)))
+            .child(
+                line("Text size")
+                    .child(step("size-less", "−", |t| t.size = (t.size - 2.0).max(16.0)))
+                    .child(div().w_8().text_center().child(format!("{:.0}", theme.size)))
+                    .child(step("size-more", "+", |t| t.size = (t.size + 2.0).min(140.0))),
+            )
+            .child(
+                line("Margin")
+                    .child(step("margin-less", "−", |t| t.margin = (t.margin - 8.0).max(0.0)))
+                    .child(div().w_8().text_center().child(format!("{:.0}", theme.margin)))
+                    .child(step("margin-more", "+", |t| t.margin = (t.margin + 8.0).min(240.0))),
+            )
+            .child(
+                line("Text")
+                    .child(ColorPicker::new(&self.colors[0]))
+                    .child(icon_button("theme-bold", "bold", "Bold", theme.bold).on_click(
+                        cx.listener(|this, _, _, cx| this.change(cx, |t| t.bold = !t.bold)),
+                    ))
+                    .child(button("theme-shadow", None, "Shadow", theme.shadow).on_click(
+                        cx.listener(|this, _, _, cx| this.change(cx, |t| t.shadow = !t.shadow)),
+                    )),
+            )
+            .child(
+                line("Background")
+                    .child(ColorPicker::new(&self.colors[1]))
+                    .child(ColorPicker::new(&self.colors[2])),
+            )
+            .child(
+                line("Movement")
+                    .child(button("still", None, "None", still).on_click(cx.listener(
+                        |this, _, _, cx| {
+                            this.change(cx, |theme| (theme.motion, theme.media) = (None, None))
+                        },
+                    )))
+                    .children(Motion::ALL.into_iter().enumerate().map(|(index, motion)| {
+                        let on = theme.media.is_none() && theme.motion == Some(motion);
+                        button(("motion", index), None, motion.label(), on).on_click(cx.listener(
+                            move |this, _, _, cx| {
+                                this.change(cx, |theme| {
+                                    (theme.motion, theme.media) = (Some(motion), None)
+                                })
+                            },
+                        ))
+                    })),
+            )
+            .children(theme.media.as_ref().map(|media| {
+                let name = media.path.file_name().unwrap_or_default().to_string_lossy();
+                line("Picture").child(div().flex_1().min_w_0().truncate().child(name.into_owned()))
+            }))
+    }
+}

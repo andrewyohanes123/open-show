@@ -1,0 +1,150 @@
+# Checks every push. A tag such as v1.2.3 also publishes a release.
+name: Build
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  LINUX_PACKAGES: >-
+    clang cmake pkg-config libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev
+    libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libx11-dev libxcb1-dev
+    libx11-xcb-dev libfontconfig-dev libfreetype-dev libssl-dev
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends $LINUX_PACKAGES fonts-noto-core
+      - run: rustup update stable && rustup default stable && rustup component add clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo test --locked
+
+  linux:
+    # The oldest system available, so the program also runs on older ones.
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends $LINUX_PACKAGES
+      - run: rustup update stable && rustup default stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release --locked --bin openshow
+      - name: Package
+        run: |
+          version=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[0].version')
+          name=OpenShow-$version-linux-x86_64
+          mkdir -p "dist/$name"
+          cp target/release/openshow packaging/openshow.svg packaging/linux/* README.md "dist/$name/"
+          tar -C dist -czf "dist/$name.tar.gz" "$name"
+          PREFIX=$RUNNER_TEMP/prefix "dist/$name/install.sh"
+          test -x "$RUNNER_TEMP/prefix/bin/openshow"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: linux
+          path: dist/*.tar.gz
+          if-no-files-found: error
+
+  windows:
+    runs-on: windows-2022
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install GStreamer
+        run: |
+          pip install --quiet --no-deps --require-hashes --only-binary :all: -r packaging/windows/requirements.txt
+          python packaging/windows/gstreamer.py "$RUNNER_TEMP/gstreamer"
+      - run: rustup update stable && rustup default stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release --locked --bin openshow
+      - run: cargo test --release --locked
+      - name: Package
+        run: |
+          version=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[0].version')
+          name=OpenShow-$version-windows-x86_64
+          python packaging/windows/bundle.py target/release/openshow.exe "$GSTREAMER_ROOT" "dist/$name"
+          cp README.md "dist/$name/"
+          echo "BUNDLE=dist/$name" >> "$GITHUB_ENV"
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+      - name: Play a video with only the packaged files
+        run: |
+          gst-launch-1.0 -q videotestsrc num-buffers=60 ! video/x-raw,width=640,height=360 ! openh264enc ! h264parse ! mp4mux name=mux ! filesink location=sample.mp4 \
+            audiotestsrc num-buffers=80 ! avenc_aac ! mux.
+          cp -r "$BUNDLE" trial
+          cp "$GSTREAMER_ROOT/bin/gst-launch-1.0.exe" trial/bin/
+          cd trial
+          PATH=/c/Windows/System32 GST_REGISTRY="$(pwd -W)/registry.bin" ./bin/gst-launch-1.0.exe \
+            playbin3 "uri=file:///$(pwd -W)/../sample.mp4" video-sink=fakesink audio-sink=fakesink
+      - name: Start the packaged program
+        shell: pwsh
+        run: |
+          $env:PATH = "C:\Windows\System32;C:\Windows"
+          $app = Start-Process "$env:BUNDLE\bin\OpenShow.exe" -PassThru
+          Start-Sleep 15
+          Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+          $screen = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+          $picture = New-Object System.Drawing.Bitmap $screen.Width, $screen.Height
+          [System.Drawing.Graphics]::FromImage($picture).CopyFromScreen($screen.Location, [System.Drawing.Point]::Empty, $screen.Size)
+          $picture.Save("$PWD\screenshot.png")
+          if ($app.HasExited) { throw "OpenShow stopped with code $($app.ExitCode)" }
+          if (-not (Test-Path "$env:LOCALAPPDATA\OpenShow\library.db")) { throw "there is no library" }
+          Stop-Process $app
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: windows-screenshot
+          path: screenshot.png
+      - name: Make the installer
+        shell: pwsh
+        run: |
+          $iscc = (Get-ChildItem "C:\Program Files (x86)\Inno Setup *\ISCC.exe" | Select-Object -First 1).FullName
+          & $iscc /Qp "/DVersion=$env:VERSION" "/DSource=$(Resolve-Path $env:BUNDLE)" "/O$PWD\dist" packaging\windows\openshow.iss
+          if ($LASTEXITCODE) { throw "Inno Setup failed" }
+          Compress-Archive $env:BUNDLE "$env:BUNDLE.zip"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: windows
+          path: |
+            dist/*.zip
+            dist/*.exe
+          if-no-files-found: error
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [check, linux, windows]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: files
+      - run: |
+          cd files && rm -rf windows-screenshot && mv */* . 
+          version=${GITHUB_REF_NAME#v}
+          ls -l
+          for file in "OpenShow-$version-linux-x86_64.tar.gz" "OpenShow-$version-windows-x86_64.zip" "OpenShow-$version-windows-x86_64-setup.exe"; do
+            test -f "$file" || { echo "the tag does not match the version in Cargo.toml"; exit 1; }
+          done
+          sha256sum OpenShow-* > SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" --title "OpenShow $version" --generate-notes OpenShow-* SHA256SUMS

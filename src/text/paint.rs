@@ -1,0 +1,184 @@
+//! Measures and paints a laid-out document with GPUI's text system.
+
+use super::{
+    layout::{Fragment, Layout, Measure, fit_scale, layout},
+    model::{Document, SpanStyle},
+};
+use gpui_kit::*;
+
+/// Slides are laid out in these units and scaled to whatever shows them.
+pub const SLIDE_WIDTH: f32 = 960.0;
+pub const SLIDE_HEIGHT: f32 = 540.0;
+const LINE_SPACING: f32 = 1.28;
+
+/// What spans inherit when they do not set a property themselves.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TextDefaults {
+    pub family: SharedString,
+    pub size: f32,
+    pub color: u32,
+    pub bold: bool,
+}
+
+impl TextDefaults {
+    fn size_of(&self, style: &SpanStyle) -> f32 {
+        style.size.unwrap_or(self.size)
+    }
+
+    fn font_of(&self, style: &SpanStyle) -> Font {
+        let mut font = font(style.family.clone().map_or(self.family.clone(), SharedString::from));
+        if style.bold.unwrap_or(self.bold) {
+            font.weight = FontWeight::BOLD;
+        }
+        if style.italic {
+            font.style = FontStyle::Italic;
+        }
+        font
+    }
+
+    fn color_of(&self, style: &SpanStyle) -> Hsla {
+        rgb(style.color.unwrap_or(self.color)).into()
+    }
+}
+
+/// Measures in slide points. `shrink` is the auto-fit factor.
+pub struct WindowMeasure<'a> {
+    pub window: &'a Window,
+    pub defaults: &'a TextDefaults,
+    pub shrink: f32,
+}
+
+fn shape(
+    window: &Window,
+    text: &str,
+    size: f32,
+    font: Font,
+    color: Hsla,
+    underline: bool,
+) -> ShapedLine {
+    let run = TextRun {
+        len: text.len(),
+        font,
+        color,
+        background_color: None,
+        underline: underline.then(|| UnderlineStyle {
+            color: Some(color),
+            thickness: px((size / 16.0).max(1.0)),
+            wavy: false,
+        }),
+        strikethrough: None,
+    };
+    window.text_system().shape_line(text.to_owned().into(), px(size), &[run], None)
+}
+
+impl Measure for WindowMeasure<'_> {
+    fn width(&mut self, text: &str, style: &SpanStyle) -> f32 {
+        if text.is_empty() {
+            return 0.0;
+        }
+        let size = self.defaults.size_of(style) * self.shrink;
+        let font = self.defaults.font_of(style);
+        f32::from(shape(self.window, text, size, font, black(), false).width())
+    }
+
+    fn line_height(&mut self, style: &SpanStyle) -> f32 {
+        self.defaults.size_of(style) * self.shrink * LINE_SPACING
+    }
+}
+
+pub fn layout_in_window(
+    document: &Document,
+    width: f32,
+    defaults: &TextDefaults,
+    shrink: f32,
+    window: &Window,
+) -> Layout {
+    layout(document, width, &mut WindowMeasure { window, defaults, shrink })
+}
+
+/// Lays the document out at the largest size that fits the box.
+pub fn layout_to_fit(
+    document: &Document,
+    width: f32,
+    height: f32,
+    defaults: &TextDefaults,
+    window: &Window,
+) -> (Layout, f32) {
+    let shrink = fit_scale(document, width, height, 0.2, |shrink, document, width| {
+        layout_in_window(document, width, defaults, shrink, window)
+    });
+    (layout_in_window(document, width, defaults, shrink, window), shrink)
+}
+
+/// Where and how large to paint a layout.
+#[derive(Clone, Copy)]
+pub struct Placement {
+    pub origin: Point<Pixels>,
+    /// Screen pixels per slide point.
+    pub zoom: f32,
+    pub shrink: f32,
+    pub shadow: bool,
+}
+
+pub fn paint_layout(
+    document: &Document,
+    layout: &Layout,
+    defaults: &TextDefaults,
+    placement: Placement,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let Placement { origin, zoom, shrink, shadow } = placement;
+    for line in &layout.lines {
+        let text = &document.paragraphs[line.paragraph].text;
+        // Spaces at the end of a line hang outside it and stay invisible.
+        let words = |fragment: &Fragment| !text[fragment.range.clone()].trim().is_empty();
+        let shown = line.fragments.iter().rposition(words).map_or(0, |last| last + 1);
+        for fragment in &line.fragments[..shown] {
+            let piece = &text[fragment.range.clone()];
+            let blank = piece.trim().is_empty();
+            if blank && !fragment.style.underline {
+                continue;
+            }
+            let size = defaults.size_of(&fragment.style) * shrink * zoom;
+            let height = size * LINE_SPACING;
+            let at = origin
+                + point(
+                    px(fragment.x * zoom),
+                    // Mixed sizes on one line share its bottom edge.
+                    px((line.y + line.height) * zoom - height),
+                );
+            let color = defaults.color_of(&fragment.style);
+            if blank {
+                // Justified gaps are wider than the spaces inside them.
+                let thickness = px((size / 16.0).max(1.0));
+                let bounds = Bounds::new(
+                    at + point(px(0.0), px(height * 0.86)),
+                    size_of(fragment.width * zoom, thickness),
+                );
+                window.paint_quad(fill(bounds, color));
+                continue;
+            }
+            let piece = piece.trim_end_matches('\t');
+            let font = defaults.font_of(&fragment.style);
+            if shadow {
+                let offset = px((size * 0.045).max(0.5));
+                let under = shape(window, piece, size, font.clone(), black().opacity(0.6), false);
+                let _ = under.paint(
+                    at + point(offset, offset),
+                    px(height),
+                    TextAlign::Left,
+                    None,
+                    window,
+                    cx,
+                );
+            }
+            let shaped = shape(window, piece, size, font, color, fragment.style.underline);
+            let _ = shaped.paint(at, px(height), TextAlign::Left, None, window, cx);
+        }
+    }
+}
+
+fn size_of(width: f32, height: Pixels) -> Size<Pixels> {
+    size(px(width), height)
+}

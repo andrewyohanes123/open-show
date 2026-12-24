@@ -1,0 +1,9 @@
+# GStreamer for Windows as its own project publishes it, and a reader for DLLs.
+# The parts under the GPL, gstreamer_plugins_gpl, are left out on purpose.
+gstreamer_ext_runtime==1.28.10 --hash=sha256:6cc9c3502580d7029f1e9ebaffab189e18beda9a8017abaf1d21837921cd6a4a
+gstreamer_libs==1.28.10 --hash=sha256:b2de088f190f7515e5eb5e28a2575b506584dd6847b5f682673de9d1f8d318b1
+gstreamer_plugins_libs==1.28.10 --hash=sha256:31bc6d9dfac88dcedb01c2de147eb26f5fd1397076b5957e1b72135e09af4791
+gstreamer_plugins==1.28.10 --hash=sha256:d34bd48bbe5f944ce91cb7b228bfa500a1bb758240c45ff674a9fe0af2a4a537
+gstreamer_plugins_restricted==1.28.10 --hash=sha256:8f8d68eb2f326a8a9bef429f38055750b0be4353032d3a35fda2bb37ae94c967
+gstreamer_cli==1.28.10 --hash=sha256:fa58505013117aafbe4eb440bf7892cefaf726346e162bce33536fda4a2d78f3
+pefile==2024.8.26 --hash=sha256:76f8b485dcd3b1bb8166f1128d395fa3d87af26360c2358fb75b80019b957c6f

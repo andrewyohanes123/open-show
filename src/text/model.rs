@@ -1,0 +1,302 @@
+//! Paragraph-based rich text. Lengths are in points on a 960 pt wide slide, so
+//! a document looks the same in the editor, a thumbnail and on the projector.
+
+use serde::{Deserialize, Serialize};
+use std::ops::Range;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Align {
+    Left,
+    #[default]
+    Center,
+    Right,
+    Justify,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SpanStyle {
+    /// `None` follows the slide theme, which may be bold itself.
+    pub bold: Option<bool>,
+    pub italic: bool,
+    pub underline: bool,
+    /// `None` inherits from the slide theme.
+    pub size: Option<f32>,
+    pub color: Option<u32>,
+    pub family: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Span {
+    pub len: usize,
+    #[serde(flatten)]
+    pub style: SpanStyle,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ParagraphStyle {
+    pub align: Align,
+    pub indent_left: f32,
+    pub indent_right: f32,
+    /// Relative to `indent_left`; negative makes a hanging indent.
+    pub first_line: f32,
+    pub tab_stops: Vec<f32>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Paragraph {
+    pub text: String,
+    pub style: ParagraphStyle,
+    pub spans: Vec<Span>,
+}
+
+/// A caret position: paragraph index and byte offset into its text.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Position {
+    pub paragraph: usize,
+    pub offset: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Document {
+    pub paragraphs: Vec<Paragraph>,
+}
+
+impl Default for Document {
+    fn default() -> Self {
+        Self { paragraphs: vec![Paragraph::default()] }
+    }
+}
+
+impl Paragraph {
+    pub fn plain(text: impl Into<String>) -> Self {
+        Self { text: text.into(), ..Self::default() }
+    }
+
+    /// Spans covering the whole text, filling gaps with the default style.
+    pub fn full_spans(&self) -> Vec<Span> {
+        let mut out = Vec::new();
+        let mut used = 0;
+        for span in &self.spans {
+            let len = span.len.min(self.text.len() - used);
+            if len > 0 {
+                out.push(Span { len, style: span.style.clone() });
+                used += len;
+            }
+        }
+        if used < self.text.len() {
+            out.push(Span { len: self.text.len() - used, style: SpanStyle::default() });
+        }
+        out
+    }
+
+    pub fn style_at(&self, offset: usize) -> SpanStyle {
+        let mut end = 0;
+        for span in self.full_spans() {
+            end += span.len;
+            if offset <= end {
+                return span.style;
+            }
+        }
+        SpanStyle::default()
+    }
+
+    fn slice_spans(&self, range: Range<usize>) -> Vec<Span> {
+        let mut out = Vec::new();
+        let mut start = 0;
+        for span in self.full_spans() {
+            let end = start + span.len;
+            let len = end.min(range.end).saturating_sub(start.max(range.start));
+            if len > 0 {
+                out.push(Span { len, style: span.style });
+            }
+            start = end;
+        }
+        out
+    }
+
+    fn set_spans(&mut self, spans: Vec<Span>) {
+        let mut merged: Vec<Span> = Vec::with_capacity(spans.len());
+        for span in spans.into_iter().filter(|span| span.len > 0) {
+            match merged.last_mut() {
+                Some(last) if last.style == span.style => last.len += span.len,
+                _ => merged.push(span),
+            }
+        }
+        if merged.iter().all(|span| span.style == SpanStyle::default()) {
+            merged.clear();
+        }
+        self.spans = merged;
+    }
+}
+
+impl Document {
+    pub fn from_plain(text: &str) -> Self {
+        let paragraphs: Vec<_> = text.lines().map(Paragraph::plain).collect();
+        if paragraphs.is_empty() { Self::default() } else { Self { paragraphs } }
+    }
+
+    /// Puts new words in, keeping the formatting of lines that stay and giving
+    /// new lines the look of the line they replace.
+    pub fn with_words(&self, text: &str) -> Self {
+        let mut old: Vec<Option<&Paragraph>> = self.paragraphs.iter().map(Some).collect();
+        let last = self.paragraphs.len().saturating_sub(1);
+        let paragraphs: Vec<Paragraph> = text
+            .lines()
+            .enumerate()
+            .map(|(index, line)| {
+                let same = old.iter_mut().find(|old| old.is_some_and(|old| old.text == line));
+                if let Some(same) = same.and_then(Option::take) {
+                    return same.clone();
+                }
+                let mut new = Paragraph::plain(line);
+                if let Some(model) = self.paragraphs.get(index.min(last)) {
+                    new.style = model.style.clone();
+                    new.set_spans(vec![Span { len: line.len(), style: model.style_at(0) }]);
+                }
+                new
+            })
+            .collect();
+        if paragraphs.is_empty() { Self::default() } else { Self { paragraphs } }
+    }
+
+    pub fn to_plain(&self) -> String {
+        let lines: Vec<&str> = self.paragraphs.iter().map(|p| p.text.as_str()).collect();
+        lines.join("\n")
+    }
+
+    pub fn end(&self) -> Position {
+        let paragraph = self.paragraphs.len() - 1;
+        Position { paragraph, offset: self.paragraphs[paragraph].text.len() }
+    }
+
+    /// Replaces a range with text and returns the caret after it. New
+    /// paragraphs inherit the alignment and indents of the one they split.
+    pub fn replace(&mut self, range: Range<Position>, text: &str, style: &SpanStyle) -> Position {
+        let head = &self.paragraphs[range.start.paragraph];
+        let tail = &self.paragraphs[range.end.paragraph];
+        let paragraph_style = head.style.clone();
+        let head_text = head.text[..range.start.offset].to_owned();
+        let head_spans = head.slice_spans(0..range.start.offset);
+        let tail_text = tail.text[range.end.offset..].to_owned();
+        let tail_spans = tail.slice_spans(range.end.offset..tail.text.len());
+
+        let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+        let pieces: Vec<&str> = normalized.split('\n').collect();
+        let last = pieces.len() - 1;
+        let mut caret = range.start;
+        let mut inserted = Vec::with_capacity(pieces.len());
+        for (index, piece) in pieces.iter().enumerate() {
+            let mut text = String::new();
+            let mut spans = Vec::new();
+            if index == 0 {
+                text.push_str(&head_text);
+                spans.extend(head_spans.iter().cloned());
+            }
+            text.push_str(piece);
+            spans.push(Span { len: piece.len(), style: style.clone() });
+            if index == last {
+                caret = Position {
+                    paragraph: range.start.paragraph + index,
+                    offset: text.len(),
+                };
+                text.push_str(&tail_text);
+                spans.extend(tail_spans.iter().cloned());
+            }
+            let mut paragraph =
+                Paragraph { text, style: paragraph_style.clone(), spans: Vec::new() };
+            paragraph.set_spans(spans);
+            inserted.push(paragraph);
+        }
+        self.paragraphs.splice(range.start.paragraph..=range.end.paragraph, inserted);
+        caret
+    }
+
+    pub fn update_spans(&mut self, range: Range<Position>, change: impl Fn(&mut SpanStyle)) {
+        let (first, last) = (range.start.paragraph, range.end.paragraph);
+        let paragraphs = self.paragraphs.iter_mut().enumerate();
+        for (index, paragraph) in paragraphs.take(last + 1).skip(first) {
+            let len = paragraph.text.len();
+            let start = if index == range.start.paragraph { range.start.offset } else { 0 };
+            let end = if index == range.end.paragraph { range.end.offset } else { len };
+            let mut spans = paragraph.slice_spans(0..start);
+            spans.extend(paragraph.slice_spans(start..end).into_iter().map(|mut span| {
+                change(&mut span.style);
+                span
+            }));
+            spans.extend(paragraph.slice_spans(end..len));
+            paragraph.set_spans(spans);
+        }
+    }
+
+    pub fn update_paragraphs(
+        &mut self,
+        range: Range<usize>,
+        change: impl Fn(&mut ParagraphStyle),
+    ) {
+        for paragraph in &mut self.paragraphs[range] {
+            change(&mut paragraph.style);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn at(paragraph: usize, offset: usize) -> Position {
+        Position { paragraph, offset }
+    }
+
+    #[test]
+    fn split_keeps_paragraph_format() {
+        let mut doc = Document::from_plain("alpha beta");
+        doc.update_paragraphs(0..1, |style| {
+            style.align = Align::Justify;
+            style.indent_left = 36.0;
+            style.first_line = -18.0;
+        });
+        let caret = doc.replace(at(0, 5)..at(0, 6), "\n", &SpanStyle::default());
+        assert_eq!(caret, at(1, 0));
+        assert_eq!(doc.to_plain(), "alpha\nbeta");
+        assert_eq!(doc.paragraphs[0].style, doc.paragraphs[1].style);
+    }
+
+    #[test]
+    fn delete_across_paragraphs_joins_them() {
+        let mut doc = Document::from_plain("one\ntwo\nthree");
+        let caret = doc.replace(at(0, 2)..at(2, 2), "", &SpanStyle::default());
+        assert_eq!((caret, doc.to_plain().as_str()), (at(0, 2), "onree"));
+    }
+
+    #[test]
+    fn bold_applies_only_to_selection_and_round_trips() {
+        let mut doc = Document::from_plain("one two\nthree");
+        doc.update_spans(at(0, 4)..at(1, 2), |style| style.bold = Some(true));
+        assert_eq!(doc.paragraphs[0].style_at(2).bold, None);
+        assert_eq!(doc.paragraphs[0].style_at(6).bold, Some(true));
+        assert_eq!(doc.paragraphs[1].style_at(1).bold, Some(true));
+        assert_eq!(doc.paragraphs[1].style_at(4).bold, None);
+        let json = serde_json::to_string(&doc).unwrap();
+        assert_eq!(serde_json::from_str::<Document>(&json).unwrap(), doc);
+    }
+
+    #[test]
+    fn new_words_keep_the_look_of_the_old() {
+        let mut document = Document::from_plain("First\nSecond\nThird");
+        document.update_paragraphs(1..2, |style| style.align = Align::Right);
+        let second = Position { paragraph: 1, offset: 0 }..Position { paragraph: 1, offset: 6 };
+        document.update_spans(second, |style| style.bold = Some(true));
+        // A line inserted above must not shift formatting onto the wrong line.
+        let changed = document.with_words("New\nFirst\nSecond\nThird");
+        assert_eq!(changed.paragraphs[2], document.paragraphs[1]);
+        assert_eq!(changed.to_plain(), "New\nFirst\nSecond\nThird");
+        let corrected = document.with_words("First\nSeconds\nThird");
+        assert_eq!(corrected.paragraphs[1].style.align, Align::Right);
+        assert_eq!(corrected.paragraphs[1].style_at(7).bold, Some(true));
+        assert_eq!(document.with_words(""), Document::default());
+    }
+}

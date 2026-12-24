@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256">
+  <defs>
+    <linearGradient id="room" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#2b2f45"/>
+      <stop offset="1" stop-color="#12141f"/>
+    </linearGradient>
+    <linearGradient id="screen" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#ffd58a"/>
+      <stop offset="1" stop-color="#f08a5d"/>
+    </linearGradient>
+  </defs>
+  <rect x="8" y="8" width="240" height="240" rx="52" fill="url(#room)"/>
+  <path d="M84 206 L48 150 H208 L172 206 Z" fill="#ffd58a" opacity=".16"/>
+  <rect x="40" y="58" width="176" height="100" rx="12" fill="url(#screen)"/>
+  <g fill="#1a1c2a">
+    <rect x="72" y="84" width="112" height="11" rx="5.5"/>
+    <rect x="88" y="103" width="80" height="11" rx="5.5"/>
+    <rect x="80" y="122" width="96" height="11" rx="5.5"/>
+  </g>
+  <rect x="84" y="198" width="88" height="12" rx="6" fill="#ffd58a"/>
+</svg>

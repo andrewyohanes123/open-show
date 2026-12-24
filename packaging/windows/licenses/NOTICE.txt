@@ -1,0 +1,16 @@
+OpenShow for Windows comes with unmodified parts of GStreamer 1.28.10 and the
+libraries it uses, among them GLib and FFmpeg:
+
+    bin\             the libraries, except OpenShow.exe
+    lib\             plugins
+    libexec\         the plugin scanner
+
+They are used under the GNU Lesser General Public License, version 2.1 or
+later (LGPL-2.1.txt), or under more permissive licences. OpenShow loads them as
+separate files, so you may replace them with your own builds.
+
+They come from the packages gstreamer_libs, gstreamer_plugins_libs,
+gstreamer_plugins, gstreamer_plugins_restricted and gstreamer_ext_runtime on
+https://pypi.org, where the licence of each part is listed. The source code is
+at https://gstreamer.freedesktop.org/src/ and, with the build recipes for all
+parts, at https://gitlab.freedesktop.org/gstreamer/cerbero.

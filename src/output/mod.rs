@@ -1,0 +1,400 @@
+//! The windows the congregation and the people on stage see.
+
+use crate::{
+    app::{AppState, Role, Screen},
+    slide::{Moment, Slide, Theme, playing, slide_at, slide_view},
+    ui::palette::PALETTE,
+};
+use gpui_kit::{prelude::*, *};
+use std::{
+    path::PathBuf,
+    rc::Rc,
+    time::{Duration, Instant},
+};
+
+const FADE: Duration = Duration::from_millis(350);
+
+#[derive(Clone, PartialEq)]
+enum Picture {
+    Slide(Box<(Option<Slide>, Theme)>),
+    Black,
+    Logo(Option<PathBuf>),
+}
+
+pub struct OutputView {
+    state: Entity<AppState>,
+    /// The display this window is on; its setup may change while open.
+    display: String,
+    current: Picture,
+    previous: Picture,
+    /// Restarts the fade whenever the picture changes.
+    generation: usize,
+    opened: Instant,
+    /// Redraws for new video frames of the players in use.
+    frames: Vec<(EntityId, Subscription)>,
+    _observer: Subscription,
+    _clock: Task<()>,
+}
+
+fn picture(state: &AppState, display: &str) -> Picture {
+    match (state.screen, &state.live) {
+        (Screen::Black, _) => Picture::Black,
+        (Screen::Logo, _) => Picture::Logo(state.logo.clone()),
+        (_, None) => Picture::Black,
+        (screen, Some(cue)) => {
+            // Kept without the running clock, which must not cause a fade.
+            let slide = (screen == Screen::Show).then(|| cue.current().cloned()).flatten();
+            let setup = state.screens.get(display).cloned().unwrap_or_default();
+            Picture::Slide(Box::new((slide, state.theme_on(&setup, &cue.item))))
+        }
+    }
+}
+
+fn logo(path: &Option<PathBuf>) -> AnyElement {
+    let area = div().size_full().flex().items_center().justify_center();
+    match path {
+        Some(path) => area
+            .bg(black())
+            .child(img(path.clone()).size_full().object_fit(ObjectFit::Contain))
+            .into_any_element(),
+        None => area
+            .bg(rgb(PALETTE.base))
+            .text_color(rgb(PALETTE.text))
+            .text_size(px(96.0))
+            .child("OpenShow")
+            .into_any_element(),
+    }
+}
+
+/// Sizes given for a 1920 × 1080 screen, scaled to the real one.
+#[derive(Clone, Copy)]
+struct Unit(f32);
+
+impl Unit {
+    fn of_window(window: &Window) -> Self {
+        let size = window.viewport_size();
+        Self((f32::from(size.width) / 1920.0).min(f32::from(size.height) / 1080.0))
+    }
+
+    fn of(self, size: f32) -> Pixels {
+        px(size * self.0)
+    }
+}
+
+/// A message running along the screen.
+fn ticker(message: String, unit: Unit) -> Div {
+    div()
+        .w_full()
+        .flex_none()
+        .py(unit.of(16.0))
+        .bg(black().opacity(0.92))
+        .text_color(white())
+        .text_size(unit.of(40.0))
+        .overflow_hidden()
+        .child(div().whitespace_nowrap().child(message).with_animation(
+            "ticker",
+            Animation::new(Duration::from_secs(18)).repeat(),
+            |line, progress| line.ml(relative(1.0 - 2.0 * progress)),
+        ))
+}
+
+/// The number of a child whose parents are asked to come.
+fn nursery(number: String, unit: Unit) -> Div {
+    div()
+        .flex_none()
+        .px(unit.of(24.0))
+        .py(unit.of(8.0))
+        .rounded(unit.of(12.0))
+        .bg(rgb(PALETTE.live))
+        .text_color(white())
+        .text_size(unit.of(48.0))
+        .line_height(relative(1.1))
+        .child(number)
+}
+
+impl OutputView {
+    pub fn new(state: Entity<AppState>, display: String, cx: &mut Context<Self>) -> Self {
+        let current = picture(state.read(cx), &display);
+        let observer = cx.observe(&state, |this: &mut Self, state, cx| {
+            let next = picture(state.read(cx), &this.display);
+            if next != this.current {
+                this.previous = std::mem::replace(&mut this.current, next);
+                this.generation += 1;
+            }
+            this.follow_players(cx);
+            cx.notify();
+        });
+        let clock = cx.spawn(async move |this: WeakEntity<Self>, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_secs(1)).await;
+                let alive = this.update(cx, |this, cx| {
+                    if this.role(cx) == Role::Stage {
+                        cx.notify();
+                    }
+                });
+                if alive.is_err() {
+                    break;
+                }
+            }
+        });
+        let mut this = Self {
+            state,
+            display,
+            previous: current.clone(),
+            current,
+            generation: 0,
+            opened: Instant::now(),
+            frames: Vec::new(),
+            _observer: observer,
+            _clock: clock,
+        };
+        this.follow_players(cx);
+        this
+    }
+
+    fn role(&self, cx: &App) -> Role {
+        self.state.read(cx).screens.get(&self.display).map_or(Role::Audience, |setup| setup.role)
+    }
+
+    fn follow_players(&mut self, cx: &mut Context<Self>) {
+        let players = self.state.read(cx).players.clone();
+        self.frames.retain(|(id, _)| players.iter().any(|player| player.entity_id() == *id));
+        for player in players {
+            if !self.frames.iter().any(|(id, _)| *id == player.entity_id()) {
+                let redraw = cx.observe(&player, |_, _, cx| cx.notify());
+                self.frames.push((player.entity_id(), redraw));
+            }
+        }
+    }
+
+    fn paint(&self, picture: &Picture, cx: &App) -> AnyElement {
+        let content = match picture {
+            Picture::Black => return div().size_full().bg(black()).into_any_element(),
+            Picture::Logo(path) => return logo(path),
+            Picture::Slide(content) => content,
+        };
+        let state = self.state.read(cx);
+        let (mut slide, theme) = (**content).clone();
+        let video = playing(slide.as_ref(), &theme)
+            .and_then(|(media, looping)| state.player(&media, looping, cx)?.read(cx).frame.clone());
+        if slide.as_ref().is_some_and(|slide| slide.countdown.is_some())
+            && let Some(live) = state.live_slide().filter(|live| live.countdown.is_some())
+        {
+            slide = Some(live);
+        }
+        // Counted from the epoch of the window, so slides share one movement.
+        let time = self.opened.elapsed().as_secs_f32() + Moment::default().time;
+        slide_at(slide, theme, Moment { video, time }).into_any_element()
+    }
+
+    fn stage(&self, unit: Unit, cx: &App) -> AnyElement {
+        let state = self.state.read(cx);
+        let look = |color, size| Theme {
+            background: (0, 0),
+            size,
+            color,
+            margin: 32.0,
+            shadow: false,
+            ..Theme::default()
+        };
+        let cue = state.live.as_ref();
+        // Musicians keep their words even while the audience sees black.
+        let now = state.live_slide().map(|slide| Slide { caption: String::new(), ..slide });
+        let next = cue.and_then(|cue| cue.item.slides.get(cue.slide + 1)).cloned();
+        let label = now.as_ref().map(|slide| slide.label.clone()).unwrap_or_default();
+        let next_label = next.as_ref().map_or("End".to_owned(), |next| format!("Next: {}", next.label));
+        let hidden = match state.screen {
+            Screen::Show => None,
+            Screen::Clear => Some("Text cleared"),
+            Screen::Black => Some("Screen black"),
+            Screen::Logo => Some("Showing logo"),
+        };
+        let muted = rgb(PALETTE.muted);
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .bg(black())
+            .text_color(white())
+            .text_size(unit.of(30.0))
+            .child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap(unit.of(16.0))
+                    .px(unit.of(24.0))
+                    .h(unit.of(76.0))
+                    .child(div().text_color(rgb(PALETTE.accent)).child(label))
+                    .child(div().flex_1().min_w_0().truncate().text_color(muted)
+                        .child(cue.map(|cue| cue.item.title.clone()).unwrap_or_default()))
+                    .children(hidden.map(|text| div().text_color(rgb(PALETTE.live)).child(text)))
+                    .children(state.nursery.clone().map(|number| nursery(number, unit)))
+                    .child(jiff::Zoned::now().strftime("%H:%M:%S").to_string()),
+            )
+            .child(div().flex_1().min_h_0().child(slide_view(now, look(0xffffff, 54.0))))
+            .child(
+                div()
+                    .h(relative(0.26))
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .border_t_1()
+                    .border_color(rgb(PALETTE.line))
+                    .child(div().w(unit.of(320.0)).flex_none().px(unit.of(24.0)).text_color(muted).child(next_label))
+                    .child(div().h_full().flex_1().min_w_0()
+                        .child(slide_view(next, look(PALETTE.muted, 84.0)))),
+            )
+            .children(state.message.clone().map(|message| ticker(message, unit)))
+            .into_any_element()
+    }
+}
+
+impl Render for OutputView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let stage = self.role(cx) == Role::Stage;
+        let unit = Unit::of_window(window);
+        let moving = |picture: &Picture| match picture {
+            Picture::Slide(content) => {
+                let (slide, theme) = &**content;
+                let covered = slide.as_ref().is_some_and(|slide| slide.media.is_some());
+                theme.motion.is_some() && theme.media.is_none() && !covered
+            }
+            _ => false,
+        };
+        if !stage && moving(&self.current) {
+            window.request_animation_frame();
+        }
+        let layer = |child: AnyElement| div().absolute().inset_0().child(child);
+        let pictures = if stage {
+            vec![layer(self.stage(unit, cx)).into_any_element()]
+        } else {
+            vec![
+                layer(self.paint(&self.previous, cx)).into_any_element(),
+                layer(self.paint(&self.current, cx))
+                    .with_animation(("fade", self.generation), Animation::new(FADE), |layer, at| {
+                        layer.opacity(at)
+                    })
+                    .into_any_element(),
+            ]
+        };
+        let state = self.state.read(cx);
+        div()
+            .relative()
+            .size_full()
+            .bg(black())
+            .children(pictures)
+            // The stage display makes room for alerts, so no words get covered.
+            .when(!stage, |this| {
+                this.children(state.message.clone().map(|message| {
+                    div().absolute().bottom_0().w_full().child(ticker(message, unit))
+                }))
+                .children(state.nursery.clone().map(|number| {
+                    let edge = unit.of(36.0);
+                    div().absolute().top(edge).right(edge).child(nursery(number, unit))
+                }))
+            })
+    }
+}
+
+/// Identifies a display across restarts, so its setup can be remembered.
+pub fn display_key(display: &Rc<dyn PlatformDisplay>) -> String {
+    display.uuid().map_or_else(|_| format!("{:?}", display.id()), |uuid| uuid.to_string())
+}
+
+/// The socket a display is plugged into, such as "HDMI-A-1". GPUI passes on
+/// only a hash of that name, so it is looked up among the computer's sockets.
+pub fn socket(display: &Rc<dyn PlatformDisplay>) -> Option<String> {
+    let id = display.uuid().ok()?;
+    let sockets = std::fs::read_dir("/sys/class/drm").ok()?;
+    let names = sockets.filter_map(|entry| entry.ok()?.file_name().into_string().ok());
+    socket_named(id, names)
+}
+
+/// The system lists sockets as "card1-HDMI-A-1".
+fn socket_named(id: uuid::Uuid, names: impl Iterator<Item = String>) -> Option<String> {
+    names
+        .filter_map(|name| name.split_once('-').map(|(_, socket)| socket.to_owned()))
+        .find(|socket| uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_DNS, socket.as_bytes()) == id)
+}
+
+type Opening = Task<Result<WindowHandle<OutputView>>>;
+
+/// Opens an output full screen on `display`, or in a window when the operator
+/// is working on that display.
+pub fn open(
+    state: Entity<AppState>,
+    display: &Rc<dyn PlatformDisplay>,
+    windowed: bool,
+    cx: &mut App,
+) -> Opening {
+    let key = display_key(display);
+    if windowed {
+        let bounds = Bounds::centered(None, size(px(960.0), px(540.0)), cx);
+        return open_with(WindowBounds::Windowed(bounds), None, WindowKind::Normal, state, key, cx);
+    }
+    let (id, bounds) = (Some(display.id()), display.bounds());
+    let fullscreen = WindowBounds::Fullscreen(bounds);
+
+    // Under Wayland the compositor decides where a fullscreen window goes,
+    // which could cover the operator. A layer surface names its display.
+    #[cfg(target_os = "linux")]
+    if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+        use layer_shell::{Anchor, KeyboardInteractivity, Layer, LayerShellOptions};
+        let kind = WindowKind::LayerShell(LayerShellOptions {
+            namespace: "openshow-output".into(),
+            layer: Layer::Overlay,
+            anchor: Anchor::all(),
+            // Covers panels instead of being pushed aside by them.
+            exclusive_zone: Some(px(-1.0)),
+            keyboard_interactivity: KeyboardInteractivity::None,
+            ..LayerShellOptions::default()
+        });
+        let surface = Bounds::new(Point::default(), bounds.size);
+        let opening =
+            open_with(WindowBounds::Windowed(surface), id, kind, state.clone(), key.clone(), cx);
+        return cx.spawn(async move |cx| match opening.await {
+            Ok(opened) => Ok(opened),
+            // Not every compositor offers layer surfaces.
+            Err(_) => {
+                cx.update(|cx| open_with(fullscreen, id, WindowKind::Normal, state, key, cx)).await
+            }
+        });
+    }
+    open_with(fullscreen, id, WindowKind::Normal, state, key, cx)
+}
+
+fn open_with(
+    bounds: WindowBounds,
+    display_id: Option<DisplayId>,
+    kind: WindowKind,
+    state: Entity<AppState>,
+    display: String,
+    cx: &mut App,
+) -> Opening {
+    let options = WindowOptions {
+        window_bounds: Some(bounds),
+        display_id,
+        kind,
+        titlebar: None,
+        focus: false,
+        app_id: Some("openshow-output".into()),
+        ..WindowOptions::default()
+    };
+    // Not the kit's `open_window`: its root view draws a frame and a shadow.
+    cx.open_window(options, move |_, cx| cx.new(|cx| OutputView::new(state, display, cx)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::socket_named;
+    use uuid::Uuid;
+
+    #[test]
+    fn displays_are_recognised_by_their_socket() {
+        let names = || ["version", "card1", "card1-DP-3", "card1-HDMI-A-1"].map(String::from);
+        let id = Uuid::new_v5(&Uuid::NAMESPACE_DNS, b"HDMI-A-1");
+        assert_eq!(socket_named(id, names().into_iter()).as_deref(), Some("HDMI-A-1"));
+        assert_eq!(socket_named(Uuid::nil(), names().into_iter()), None);
+    }
+}
