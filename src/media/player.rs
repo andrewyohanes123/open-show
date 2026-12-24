@@ -1,7 +1,7 @@
 //! Video and sound playback through GStreamer.
 
 use super::Media;
-use anyhow::{Context as _, Result, bail};
+use anyhow::{Context as _, Result, bail, ensure};
 use gpui_kit::{Context, RenderImage, SharedString, Task};
 use gstreamer::{self as gst, prelude::*};
 use gstreamer_app::{AppSink, AppSinkCallbacks};
@@ -27,6 +27,9 @@ impl Drop for Pipeline {
 }
 
 fn pipeline(path: &Path, sink: &AppSink, mute: bool) -> Result<Pipeline> {
+    // Only the name, as the status bar has no room for a whole path.
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    ensure!(path.is_file(), "{name} is not on this computer");
     let uri = gst::glib::filename_to_uri(path, None).context("invalid media path")?;
     let element = gst::ElementFactory::make("playbin3")
         .property("uri", uri.as_str())
@@ -57,6 +60,16 @@ fn explain(error: String, path: &Path) -> String {
     format!("cannot play this file; install {} and restart OpenShow", missing.join(" and "))
 }
 
+/// Why a pipeline did not start; the state change itself only says that.
+fn failure(pipeline: &Pipeline, path: &Path) -> String {
+    let error = pipeline.0.bus().and_then(|bus| bus.pop_filtered(&[gst::MessageType::Error]));
+    let reason = match error.as_ref().map(|message| message.view()) {
+        Some(gst::MessageView::Error(error)) => error.error().to_string(),
+        _ => "this file cannot be decoded".to_owned(),
+    };
+    explain(reason, path)
+}
+
 fn sink(format: &str) -> AppSink {
     let caps = gst::Caps::builder("video/x-raw").field("format", format).build();
     // Only the newest frame matters; never let a slow redraw build a queue.
@@ -82,16 +95,9 @@ pub fn save_poster(video: &Path, poster: &Path) -> Result<()> {
     gst::init()?;
     let sink = sink("RGBA");
     let pipeline = pipeline(video, &sink, true)?;
-    pipeline.0.set_state(gst::State::Paused)?;
     let wait = gst::ClockTime::from_seconds(15);
-    let (settled, _, _) = pipeline.0.state(wait);
-    if settled.is_err() {
-        let error = pipeline.0.bus().and_then(|bus| bus.pop_filtered(&[gst::MessageType::Error]));
-        let reason = match error.as_ref().map(|message| message.view()) {
-            Some(gst::MessageView::Error(error)) => error.error().to_string(),
-            _ => "this video cannot be decoded".to_owned(),
-        };
-        bail!(explain(reason, video));
+    if pipeline.0.set_state(gst::State::Paused).is_err() || pipeline.0.state(wait).0.is_err() {
+        bail!(failure(&pipeline, video));
     }
     if let Some(length) = pipeline.0.query_duration::<gst::ClockTime>() {
         let at = (length / 10).min(gst::ClockTime::from_seconds(2));
@@ -246,6 +252,21 @@ fn start(media: &Media, looping: bool, latest: &Latest) -> Result<Pipeline> {
     );
     // A background must not talk over the congregation.
     let pipeline = pipeline(&media.path, &sink, looping)?;
-    pipeline.0.set_state(gst::State::Playing).context("playback could not start")?;
+    if pipeline.0.set_state(gst::State::Playing).is_err() {
+        bail!("playback could not start: {}", failure(&pipeline, &media.path));
+    }
     Ok(pipeline)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::media::MediaKind;
+
+    #[test]
+    fn a_missing_file_is_named() {
+        let gone = Media::new("/nowhere/gone.webm".into(), MediaKind::Video);
+        let error = start(&gone, true, &Latest::default()).err().unwrap().to_string();
+        assert_eq!(error, "gone.webm is not on this computer");
+    }
 }

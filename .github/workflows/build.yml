@@ -53,7 +53,7 @@ jobs:
           cp target/release/openshow packaging/openshow.svg packaging/linux/* README.md "dist/$name/"
           mkdir "dist/$name/licenses"
           cp assets/backgrounds/CREDITS.md "dist/$name/licenses/backgrounds.md"
-          cp assets/fonts/LICENSE-Selawik.txt "dist/$name/licenses/"
+          cp assets/fonts/LICENSE-*.txt "dist/$name/licenses/"
           tar -C dist -czf "dist/$name.tar.gz" "$name"
           PREFIX=$RUNNER_TEMP/prefix "dist/$name/install.sh"
           test -x "$RUNNER_TEMP/prefix/bin/openshow"
@@ -86,7 +86,7 @@ jobs:
           python packaging/windows/bundle.py target/release/openshow.exe "$GSTREAMER_ROOT" "dist/$name"
           cp README.md "dist/$name/"
           cp assets/backgrounds/CREDITS.md "dist/$name/licenses/backgrounds.md"
-          cp assets/fonts/LICENSE-Selawik.txt "dist/$name/licenses/"
+          cp assets/fonts/LICENSE-*.txt "dist/$name/licenses/"
           echo "BUNDLE=dist/$name" >> "$GITHUB_ENV"
           echo "VERSION=$version" >> "$GITHUB_ENV"
       - name: Play videos with only the packaged files

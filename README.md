@@ -64,7 +64,7 @@ The **Studio mode** button in the toolbar switches between the two. Switching ne
 | Clicking a library item | Opens a small preview beside the library | Opens it in the preview |
 | Double-clicking a song | In the library: shows it on the screens | In the schedule: edits it |
 
-In Live mode only selecting changes the screens. Adding, moving, removing or editing items does not, and neither does opening a schedule. If Black or Logo is on, it stays on while you select, so you can prepare behind it. If you edit the item that is live, *Show changes* puts the new version on the screens.
+In Live mode only selecting an item, or choosing or changing its theme, changes the screens. Adding, moving, removing or editing items does not, and neither does opening a schedule. If Black or Logo is on, it stays on while you select, so you can prepare behind it. If you edit the item that is live, *Show changes* puts the new version on the screens.
 
 **Song credits** on the Live panel shows or hides the line with the song's number, author and copyright. It starts hidden. Some song licences, such as CCLI's, require that line on the screen. Bible references always stay.
 
@@ -73,6 +73,10 @@ OpenShow remembers the mode, song credits, window and panel sizes, library tab, 
 If a projector is unplugged during a service, its output returns when it is connected again. With a single screen, `Ctrl+Space` switches between the output and the controls.
 
 ### Themes and backgrounds
+
+Click a theme in the **Themes** tab to use it for the selected item and for whatever you add next. Beside the list you change its font, size and colours, which reaches every item that uses it. In Live mode the screens follow at once, in Studio mode only the preview does. Words given a font of their own in the editor keep it.
+
+The font list shows the fonts of the computer. *Liberation Sans*, which has the measurements of Arial, comes with OpenShow, so choose it for a schedule that has to look the same on every computer.
 
 *New from picture or video* in the **Themes** tab makes a theme from each file you choose. OpenShow picks dark or light text and dims the picture just enough to keep the words readable. You can change both, and *Automatic* brings its choice back.
 
@@ -180,6 +184,7 @@ Themes, fonts, Bibles, and schedule items other than songs and media are not imp
 | Bethlehem at dusk | Sky adapted from [ESO/ P. Horálek](https://www.eso.org/public/videos/la_silla_horalek_1/) | CC BY 4.0 |
 | Bethlehem by night | Sky adapted from [ESO/B.Tafreshi](https://www.eso.org/public/videos/uhd_bt_paranal_03/) | CC BY 4.0 |
 | Selawik font | [Microsoft](https://github.com/microsoft/Selawik) | SIL OFL 1.1 |
+| Liberation Sans font | [Liberation Fonts](https://github.com/liberationfonts/liberation-fonts) 2.1.5 | SIL OFL 1.1 |
 | Lucide icons | From GPUI Kit | ISC |
 | [GStreamer](https://gstreamer.freedesktop.org) and FFmpeg | Only in the Windows packages, unchanged | LGPL, see the `licenses` folder |
 
@@ -212,5 +217,5 @@ cargo run --release --bin seed -- eng-kjv2006_usfx.xml abc-folder/ assets/preset
 GitHub Actions tests every push to `main` and builds it for Linux and Windows. To release, raise `version` in `Cargo.toml` and push a tag with the same number:
 
 ```sh
-git tag v0.3.0 && git push origin v0.3.0
+git tag v0.3.1 && git push origin v0.3.1
 ```

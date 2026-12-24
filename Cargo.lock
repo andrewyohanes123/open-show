@@ -5247,7 +5247,7 @@ dependencies = [
 
 [[package]]
 name = "openshow"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "anyhow",
  "ashpd 0.13.13",

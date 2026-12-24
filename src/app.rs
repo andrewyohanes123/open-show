@@ -1,5 +1,6 @@
 //! Application state: the schedule and what is being previewed and shown.
 
+mod files;
 mod place;
 mod preferences;
 
@@ -13,6 +14,7 @@ use crate::{
         songs::{Section, Song},
     },
     media::{Media, player::Player},
+    object::Content,
     slide::{Slide, Theme, playing},
     text::model::{Align, Document},
 };
@@ -171,6 +173,27 @@ impl Item {
             first.caption = old.caption.clone();
         }
         item
+    }
+
+    /// Gives this another look. Words set in the font of the old theme follow
+    /// the new one; any other font was chosen for them on purpose.
+    pub fn set_theme(&mut self, theme: Theme) {
+        let old = Some(std::mem::replace(&mut self.theme, theme).family);
+        if old.as_ref() == Some(&self.theme.family) {
+            return;
+        }
+        for slide in &mut self.slides {
+            let boxes = slide.objects.iter_mut().filter_map(|object| match &mut object.content {
+                Content::Text { document, .. } => Some(document),
+                _ => None,
+            });
+            let documents = boxes.chain([&mut slide.document]);
+            for paragraph in documents.flat_map(|document| &mut document.paragraphs) {
+                for span in paragraph.spans.iter_mut().filter(|span| span.style.family == old) {
+                    span.style.family = None;
+                }
+            }
+        }
     }
 
     /// Whether the editor can open it; pictures and videos have no words.
@@ -344,6 +367,8 @@ pub struct AppState {
     /// Setup per display, by the display's stable identifier.
     pub screens: BTreeMap<String, ScreenSetup>,
     pub logo: Option<PathBuf>,
+    /// The folder with the moving backgrounds that come with OpenShow.
+    backgrounds: Option<PathBuf>,
     clock: Option<Clock>,
     airing: Airing,
 }
@@ -526,6 +551,7 @@ impl AppState {
     /// Adds a theme for each background that comes with this version, once:
     /// a theme the operator deleted stays away.
     pub fn add_backgrounds(&mut self, dir: &Path) -> Result<()> {
+        self.backgrounds = Some(dir.to_owned());
         let mut known: Vec<String> = self.db.setting("backgrounds")?.unwrap_or_default();
         let count = known.len();
         for clip in &CLIPS {
@@ -536,6 +562,10 @@ impl AppState {
                 self.themes.push(theme);
                 known.push(clip.file.to_owned());
             }
+        }
+        // The library may have been copied from another computer.
+        for theme in &mut self.themes {
+            files::find_in_theme(theme, &[dir]);
         }
         if known.len() > count {
             self.db.set_setting("themes", &self.themes)?;
@@ -549,6 +579,20 @@ impl AppState {
         self.db.set_setting("theme", &self.theme)?;
         self.db.set_setting("screens", &self.screens)?;
         self.db.set_setting("logo", &self.logo)
+    }
+
+    /// Chooses the theme for whatever comes next and for the item at hand. In
+    /// Live mode that is the one on the screens, which change at once; Studio
+    /// mode only prepares it.
+    pub fn choose_theme(&mut self, index: usize) {
+        let Some(theme) = self.themes.get(index).cloned() else { return };
+        self.theme = index;
+        let entry = self.selected.entry().and_then(|at| self.schedule.get_mut(at));
+        let live = self.live.as_mut().filter(|_| !self.prefs.studio);
+        let cues = self.preview.iter_mut().chain(live).map(|cue| &mut cue.item);
+        for item in cues.chain(entry) {
+            item.set_theme(theme.clone());
+        }
     }
 
     /// Adds a theme under a name no other theme has, and selects it.
@@ -569,14 +613,15 @@ impl AppState {
         std::iter::once(wanted.to_owned()).chain(numbered).find(|name| !taken(name)).unwrap()
     }
 
-    /// Applies an edited theme everywhere it is used, except on what the
-    /// congregation is seeing right now.
+    /// Applies an edited theme everywhere it is used. In Studio mode that does
+    /// not include what the congregation is seeing right now.
     pub fn change_theme(&mut self, index: usize, mut theme: Theme) {
         theme.name = self.free_theme_name(&theme.name, Some(index));
         let old = std::mem::replace(&mut self.themes[index], theme.clone()).name;
-        let cue = self.preview.iter_mut().map(|cue| &mut cue.item);
-        for item in self.schedule.iter_mut().chain(cue).filter(|item| item.theme.name == old) {
-            item.theme = theme.clone();
+        let live = self.live.as_mut().filter(|_| !self.prefs.studio);
+        let cues = self.preview.iter_mut().chain(live).map(|cue| &mut cue.item);
+        for item in self.schedule.iter_mut().chain(cues).filter(|item| item.theme.name == old) {
+            item.set_theme(theme.clone());
         }
         for setup in self.screens.values_mut().filter(|s| s.theme.as_ref() == Some(&old)) {
             setup.theme = Some(theme.name.clone());
@@ -612,6 +657,7 @@ impl AppState {
             players: Vec::new(),
             screens: BTreeMap::new(),
             logo: None,
+            backgrounds: None,
             clock: None,
             airing: Airing::default(),
         }
@@ -822,9 +868,14 @@ impl AppState {
     pub fn open_schedule(&mut self, path: &Path) -> Result<()> {
         let bytes =
             std::fs::read(path).with_context(|| format!("cannot open {}", path.display()))?;
-        let file: ScheduleFile =
+        let mut file: ScheduleFile =
             serde_json::from_slice(&bytes).context("this is not an OpenShow schedule")?;
         anyhow::ensure!(file.version == 1, "schedule version {} is not supported", file.version);
+        let folders: Vec<&Path> =
+            path.parent().into_iter().chain(self.backgrounds.as_deref()).collect();
+        for item in &mut file.items {
+            files::find_in_item(item, &folders);
+        }
         self.preview = None;
         self.replace_schedule(file.items);
         Ok(())
@@ -842,7 +893,12 @@ impl AppState {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{import::ImportedVerse, media::MediaKind};
+    use crate::{
+        import::ImportedVerse,
+        media::MediaKind,
+        object::{Frame, Object},
+        text::model::{Span, SpanStyle, Vertical},
+    };
 
     fn song() -> Song {
         let section = |label: &str, lines: usize| Section {
@@ -1175,21 +1231,116 @@ mod tests {
     }
 
     #[test]
-    fn theme_changes_reach_the_schedule_but_not_the_live_screen() {
+    fn theme_changes_reach_the_schedule_and_in_live_mode_the_screen() {
+        for (studio, size) in [(false, 60.0), (true, 46.0)] {
+            let mut state = service(1, studio);
+            state.select(0);
+            state.go_live();
+            state.change_theme(0, Theme { size: 60.0, ..state.themes[0].clone() });
+            assert_eq!(state.schedule[0].theme.size, 60.0);
+            assert_eq!(state.live.as_ref().unwrap().item.theme.size, size);
+            assert_eq!(state.live_changed(), studio);
+        }
+    }
+
+    #[test]
+    fn words_in_the_font_of_the_theme_follow_it() {
+        let words = |family: Option<&str>| {
+            let mut document = Document::from_plain("words");
+            let style = SpanStyle { family: family.map(Into::into), ..SpanStyle::default() };
+            document.paragraphs[0].spans = vec![Span { len: 5, style }];
+            document
+        };
+        let theme = |family: &str| Theme { family: family.into(), ..Theme::default() };
+        let slide = |first, second| Slide {
+            document: words(first),
+            objects: vec![Object::new(
+                Frame::default(),
+                Content::Text { document: words(second), vertical: Vertical::default() },
+            )],
+            ..Slide::default()
+        };
+        let slides = vec![slide(Some("Arial"), Some("Georgia")), slide(None, Some("Arial"))];
+        let mut item = Item::from_deck("Deck", slides.clone(), &theme("Arial"));
+        item.set_theme(Theme { size: 20.0, ..theme("Arial") });
+        assert_eq!(item.slides, slides);
+        item.set_theme(theme("Verdana"));
+        assert_eq!(item.slides, [slide(None, Some("Georgia")), slide(None, None)]);
+    }
+
+    #[test]
+    fn screens_follow_a_theme_by_its_name() {
         let mut state = state();
-        state.add(Item::from_song(&song(), &state.themes[0].clone()));
-        state.select(0);
         let setup = ScreenSetup { role: Role::Audience, theme: Some("Dusk".into()) };
         state.screens.insert("projector".into(), setup);
-        let edited = Theme { name: "Ember".into(), size: 60.0, ..state.themes[0].clone() };
+        let edited = Theme { name: "Ember".into(), ..state.themes[0].clone() };
         state.change_theme(0, edited);
         // "Ember" is taken by another preset.
         assert_eq!(state.themes[0].name, "Ember 2");
-        assert_eq!(state.schedule[0].theme.size, 60.0);
-        assert_eq!(state.live.as_ref().unwrap().item.theme.size, 46.0);
         assert_eq!(state.screens["projector"].theme.as_deref(), Some("Ember 2"));
         state.remove_theme(0);
         assert_eq!(state.screens["projector"].theme, None);
+    }
+
+    #[test]
+    fn choosing_a_theme_changes_the_screen_at_once_in_live_mode_only() {
+        for studio in [false, true] {
+            let mut state = service(2, studio);
+            state.select(0);
+            state.go_live();
+            state.step(true);
+            let (before, chosen) = (state.live.clone(), state.themes[3].clone());
+            state.choose_theme(3);
+            let live = state.live.clone().unwrap();
+            assert_eq!(live.item.theme == chosen, !studio);
+            assert_eq!(live.slide, before.unwrap().slide);
+            assert_eq!((&state.schedule[0].theme, state.live_changed()), (&chosen, studio));
+            assert_ne!(state.schedule[1].theme, chosen);
+        }
+        // Something from the library has no entry, but it is on the screen.
+        let mut state = service(1, false);
+        state.show(Item::from_song(&song(), &Theme::default()));
+        state.go_live();
+        state.choose_theme(3);
+        assert_eq!(state.live.unwrap().item.theme, state.themes[3]);
+        assert_ne!(state.schedule[0].theme, state.themes[3]);
+    }
+
+    #[test]
+    fn schedules_from_another_computer_find_their_files() {
+        let dir = std::env::temp_dir().join(format!("openshow-moved-{}", std::process::id()));
+        let (service, backgrounds) = (dir.join("service"), dir.join("backgrounds"));
+        std::fs::create_dir_all(&service).unwrap();
+        std::fs::write(service.join("logo.png"), "").unwrap();
+        let mut state = state();
+        state.add_backgrounds(&backgrounds).unwrap();
+        let clip = CLIPS[0].theme(CLIPS[0].install(&backgrounds).unwrap());
+        for home in ["/home/someone/", r"C:\Users\Some One\"] {
+            let away = |name: &str| PathBuf::from(format!("{home}{name}"));
+            let mut item = Item::from_song(&song(), &clip);
+            let media = item.theme.media.as_mut().unwrap();
+            media.path = away("doves-blue.webm");
+            media.poster = Some(away("doves-blue.jpg"));
+            let picture =
+                |name| Object::new(Frame::default(), Content::Picture { path: away(name) });
+            item.slides[0].objects = vec![picture("logo.png"), picture("gone.png")];
+            state.schedule = vec![item];
+            let path = service.join("a.openshow");
+            state.save_schedule(&path).unwrap();
+            state.open_schedule(&path).unwrap();
+            let item = &state.schedule[0];
+            assert_eq!(item.theme, clip);
+            let expected = [service.join("logo.png"), away("gone.png")];
+            for (object, path) in item.slides[0].objects.iter().zip(expected) {
+                assert_eq!(object.content, Content::Picture { path });
+            }
+        }
+        // A library from there works, too.
+        let index = state.themes.iter().position(|theme| theme.name == clip.name).unwrap();
+        state.themes[index].media.as_mut().unwrap().path = "/home/someone/doves-blue.webm".into();
+        state.add_backgrounds(&backgrounds).unwrap();
+        assert_eq!(state.themes[index], clip);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

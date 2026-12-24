@@ -1556,18 +1556,7 @@ impl Shell {
                 .child(div().pt_1().text_sm().truncate().child(theme.name.clone()))
                 .on_click(cx.listener(move |this, _, window, cx| {
                     window.focus(&this.focus, cx);
-                    this.configure(window, cx, |state| {
-                        state.theme = index;
-                        let theme = state.themes[index].clone();
-                        if let Some(cue) = &mut state.preview {
-                            cue.item.theme = theme.clone();
-                        }
-                        if let Some(entry) =
-                            state.selected().and_then(|at| state.schedule.get_mut(at))
-                        {
-                            entry.theme = theme;
-                        }
-                    })
+                    this.configure(window, cx, |state| state.choose_theme(index))
                 }))
         });
         div()

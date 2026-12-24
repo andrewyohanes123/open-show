@@ -3,7 +3,7 @@
 //! for what the congregation is seeing. Slides bring their own colours.
 
 use gpui_kit::{
-    App, Global, WindowAppearance,
+    App, Global, TextSystem, WindowAppearance,
     component::{Theme, ThemeConfig, ThemeMode},
 };
 use serde::{Deserialize, Serialize};
@@ -156,18 +156,31 @@ fn controls(palette: &Palette, mode: ThemeMode) -> Rc<ThemeConfig> {
     Rc::new(serde_json::from_value(config).expect("the colours are valid"))
 }
 
+/// For the window itself, where Segoe UI is missing.
+static WINDOW_FONTS: [&[u8]; 3] = [
+    include_bytes!("../../assets/fonts/selawk.ttf"),
+    include_bytes!("../../assets/fonts/selawksb.ttf"),
+    include_bytes!("../../assets/fonts/selawkb.ttf"),
+];
+
+/// For slides, so a schedule looks the same on every computer. Liberation
+/// Sans has the measurements of Arial.
+static SLIDE_FONTS: [&[u8]; 4] = [
+    include_bytes!("../../assets/fonts/LiberationSans-Regular.ttf"),
+    include_bytes!("../../assets/fonts/LiberationSans-Bold.ttf"),
+    include_bytes!("../../assets/fonts/LiberationSans-Italic.ttf"),
+    include_bytes!("../../assets/fonts/LiberationSans-BoldItalic.ttf"),
+];
+
+fn add_fonts(system: &TextSystem) -> anyhow::Result<()> {
+    let window = WINDOW_FONTS.iter().filter(|_| !cfg!(windows));
+    system.add_fonts(SLIDE_FONTS.iter().chain(window).map(|font| (*font).into()).collect())
+}
+
 /// Makes the fonts available. Must run before [`apply`].
 pub fn init(cx: &mut App) {
-    if cfg!(windows) {
-        return;
-    }
-    let fonts = [
-        include_bytes!("../../assets/fonts/selawk.ttf").as_slice().into(),
-        include_bytes!("../../assets/fonts/selawksb.ttf").as_slice().into(),
-        include_bytes!("../../assets/fonts/selawkb.ttf").as_slice().into(),
-    ];
-    if let Err(error) = cx.text_system().add_fonts(fonts.into()) {
-        eprintln!("using the system's font: {error:#}");
+    if let Err(error) = add_fonts(cx.text_system()) {
+        eprintln!("using the system's fonts: {error:#}");
     }
 }
 
@@ -185,7 +198,27 @@ pub fn apply(appearance: Appearance, system: WindowAppearance, cx: &mut App) {
 
 #[cfg(test)]
 mod tests {
-    use super::{DARK, LIGHT, Palette, ThemeMode, controls};
+    use super::{DARK, LIGHT, Palette, ThemeMode, add_fonts, controls};
+    use gpui_kit::{FontStyle, FontWeight, font, platform};
+
+    #[test]
+    fn slides_have_liberation_sans_on_every_computer() {
+        // Without a screen, only Linux has real fonts.
+        let app = if cfg!(windows) { platform::application() } else { platform::headless() };
+        let system = app.text_system();
+        add_fonts(&system).unwrap();
+        assert!(system.all_font_names().iter().any(|name| name == "Liberation Sans"));
+        let mut styles = Vec::new();
+        for weight in [FontWeight::NORMAL, FontWeight::BOLD] {
+            for style in [FontStyle::Normal, FontStyle::Italic] {
+                let mut font = font("Liberation Sans");
+                (font.weight, font.style) = (weight, style);
+                let id = system.resolve_font(&font);
+                assert!(!styles.contains(&id), "{weight:?} {style:?} has no font of its own");
+                styles.push(id);
+            }
+        }
+    }
 
     /// Contrast between two colours as WCAG defines it.
     fn contrast(a: u32, b: u32) -> f64 {
