@@ -115,6 +115,9 @@ commands! {
         SaveScheduleAs Main "save-schedule-as" "Save schedule as…" []
         EditItem Main "edit-item" "Edit selected item" []
         RemoveItem Main "remove-item" "Remove selected item" ["ctrl-delete"]
+        ThemeForAll Main "theme-for-all" "Use the current theme for all items" []
+        ThemeColors Main "theme-colors" "Use the theme's colours in the selected item" []
+        UndoLook Main "undo-look" "Undo the last theme change of items" ["ctrl-z"]
     }
     "Alerts" {
         Alerts Main "alerts" "Open alerts" ["ctrl-n"]
@@ -136,6 +139,7 @@ commands! {
         ImportMedia Main "import-media" "Import pictures, video and sound" []
         ImportPresentation Main "import-presentation" "Import PowerPoint" []
         ThemesFromFiles Main "themes-from-files" "New themes from pictures or video" []
+        CopyStyle Main "copy-style" "Copy the current theme's style to other themes" []
         ExportSongs Main "export-songs" "Export songs to EasyWorship" []
         UsageReport Main "usage-report" "Save song usage report" []
     }

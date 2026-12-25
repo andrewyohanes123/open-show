@@ -82,6 +82,16 @@ impl Ratio {
     }
 }
 
+/// A line around something. Without a width there is none.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Border {
+    /// In slide points.
+    pub width: f32,
+    /// `None` takes one that suits the colour of the text.
+    #[serde(default)]
+    pub color: Option<u32>,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Theme {
     pub name: String,
@@ -103,6 +113,12 @@ pub struct Theme {
     /// under dark text.
     #[serde(default)]
     pub dim: f32,
+    /// Around the letters, so they stand out from any background.
+    #[serde(default)]
+    pub outline: Border,
+    /// Around the slide, along its edge.
+    #[serde(default)]
+    pub border: Border,
 }
 
 impl Theme {
@@ -112,6 +128,42 @@ impl Theme {
             size: self.size,
             color: self.color,
             bold: self.bold,
+        }
+    }
+
+    /// The other end of the scale from the text, unless one was chosen.
+    pub fn outline_color(&self) -> u32 {
+        let opposite = if luminance(self.color) > 0.5 { 0x000000 } else { 0xffffff };
+        self.outline.color.unwrap_or(opposite)
+    }
+
+    pub fn border_color(&self) -> u32 {
+        self.border.color.unwrap_or(self.color)
+    }
+
+    /// Width and colour of the line around letters, if there is one.
+    pub fn letters(&self) -> Option<(f32, u32)> {
+        (self.outline.width > 0.0).then(|| (self.outline.width, self.outline_color()))
+    }
+
+    /// This theme with the text and borders of another one, but its own name
+    /// and background. Without `colors` it keeps those of its own as well,
+    /// which were chosen for that background.
+    pub fn styled_like(&self, other: &Theme, colors: bool) -> Theme {
+        let border = |own: Border, other: Border| Border {
+            width: other.width,
+            color: if colors { other.color } else { own.color },
+        };
+        Theme {
+            family: other.family.clone(),
+            size: other.size,
+            color: if colors { other.color } else { self.color },
+            bold: other.bold,
+            shadow: other.shadow,
+            margin: other.margin,
+            outline: border(self.outline, other.outline),
+            border: border(self.border, other.border),
+            ..self.clone()
         }
     }
 
@@ -146,6 +198,8 @@ impl Theme {
             media: None,
             motion,
             dim: 0.0,
+            outline: Border::default(),
+            border: Border::default(),
         };
         vec![
             theme("Dusk", (0x2b1f3d, 0x0e0a17), 0xffffff, true, true, None),
@@ -223,11 +277,14 @@ impl Slide {
         });
         chosen.unwrap_or_else(|| {
             let reserved = if self.caption.is_empty() { 0.0 } else { ratio.caption().1 };
+            // Never under the border, however small the margin.
+            let border = theme.border.width;
+            let (x, y) = (theme.margin.max(border), (theme.margin / 2.0).max(border));
             Frame {
-                x: theme.margin,
-                y: theme.margin / 2.0,
-                width: SLIDE_WIDTH - 2.0 * theme.margin,
-                height: ratio.height() - theme.margin - reserved - 24.0,
+                x,
+                y,
+                width: SLIDE_WIDTH - 2.0 * x,
+                height: ratio.height() - 2.0 * y - reserved - 24.0,
             }
         })
     }
@@ -536,6 +593,18 @@ pub fn slide_at(
                     window.paint_quad(fill(frame, theme.veil()));
                 }
             }
+            // A picture shown for itself is no background, and gets no border.
+            if theme.border.width > 0.0 && !contain {
+                let color = rgb(brightness.of(theme.border_color()));
+                window.paint_quad(quad(
+                    frame,
+                    px(0.0),
+                    transparent_black(),
+                    px((theme.border.width * zoom).max(1.0)),
+                    color,
+                    BorderStyle::Solid,
+                ));
+            }
             let Some(slide) = &slide else { return };
             let defaults = theme.text();
             let placement = Placement {
@@ -543,6 +612,7 @@ pub fn slide_at(
                 zoom: page_zoom,
                 shrink: 1.0,
                 shadow: theme.shadow,
+                outline: theme.letters(),
                 brightness,
             };
             window.with_content_mask(Some(ContentMask { bounds: frame }), |window| {
@@ -563,14 +633,20 @@ pub fn slide_at(
                     let (size, room) = ratio.caption();
                     let defaults = TextDefaults { size, bold: false, ..defaults };
                     let caption = Document::from_plain(&slide.caption);
+                    let border = if contain { 0.0 } else { theme.border.width };
+                    let x = theme.margin.max(border);
                     let place = Frame {
-                        x: theme.margin,
-                        y: ratio.height() - room - 6.0,
-                        width: SLIDE_WIDTH - 2.0 * theme.margin,
+                        x,
+                        y: ratio.height() - room - 6.0 - (border - 10.0).max(0.0),
+                        width: SLIDE_WIDTH - 2.0 * x,
                         height: room - 10.0,
                     };
+                    // Small letters would drown in the border of large ones.
+                    let outline = placement.outline;
+                    let outline = outline.map(|(width, color)| (width * size / theme.size, color));
+                    let shadow = false;
                     let placement =
-                        Placement { origin: frame.origin, zoom, shadow: false, ..placement };
+                        Placement { origin: frame.origin, zoom, shadow, outline, ..placement };
                     let at = (place, words_in(place, Ratio::Wide));
                     paint_text(&caption, at, &defaults, placement, window, cx);
                 }
@@ -605,7 +681,7 @@ pub fn words_in(place: Frame, ratio: Ratio) -> TextArea {
 #[cfg(test)]
 mod tests {
     // Named imports: GPUI's glob would shadow the built-in `#[test]`.
-    use super::{Element, Fit, Ratio, Slide, Theme, words_in};
+    use super::{Border, Element, Fit, Ratio, Slide, Theme, words_in};
     use crate::{
         media::{Media, MediaKind},
         object::{Content, Frame, Object, Shape},
@@ -654,6 +730,31 @@ mod tests {
         slide.add(shape(3.0));
         let text = serde_json::to_string(&slide).unwrap();
         assert_eq!(serde_json::from_str::<Slide>(&text).unwrap(), slide);
+    }
+
+    #[test]
+    fn themes_from_before_there_were_borders_still_open() {
+        let mut old = serde_json::to_value(Theme::default()).unwrap();
+        for name in ["outline", "border"] {
+            assert!(old.as_object_mut().unwrap().remove(name).is_some());
+        }
+        assert_eq!(serde_json::from_value::<Theme>(old).unwrap(), Theme::default());
+    }
+
+    #[test]
+    fn words_stay_inside_the_border() {
+        let slide = Slide::default();
+        let border = Border { width: 40.0, color: None };
+        let theme = Theme { margin: 0.0, border, ..Theme::default() };
+        for ratio in Ratio::ALL {
+            let area = slide.words_area(&theme, ratio);
+            assert_eq!((area.x, area.y, area.width), (40.0, 40.0, 880.0));
+            assert!(area.y + area.height <= ratio.height() - 40.0);
+            // Where the margin is wider, nothing changes.
+            let roomy = Theme { margin: 90.0, border: Border::default(), ..theme.clone() };
+            let framed = Theme { border, ..roomy.clone() };
+            assert_eq!(slide.words_area(&framed, ratio), slide.words_area(&roomy, ratio));
+        }
     }
 
     #[test]

@@ -5,7 +5,12 @@ use super::{
     palette::palette,
     widgets::*,
 };
-use crate::{backgrounds::credit, media::look::Look, motion::Motion, slide::Theme};
+use crate::{
+    backgrounds::credit,
+    media::look::Look,
+    motion::Motion,
+    slide::{Border, Theme},
+};
 use gpui_kit::{
     component::{
         color_picker::{ColorPicker, ColorPickerEvent, ColorPickerState},
@@ -22,8 +27,8 @@ pub struct ThemeEditor {
     theme: Theme,
     name: Entity<InputState>,
     font: Entity<Fonts>,
-    /// Text, top and bottom of the background.
-    colors: [Entity<ColorPickerState>; 3],
+    /// See [`colors_of`].
+    colors: [Entity<ColorPickerState>; 5],
     _subscriptions: Vec<Subscription>,
 }
 
@@ -35,12 +40,25 @@ fn to_rgb(color: Hsla) -> u32 {
     channel(color.r) << 16 | channel(color.g) << 8 | channel(color.b)
 }
 
+/// Text, top and bottom of the background, text border and slide border.
+fn colors_of(theme: &Theme) -> [u32; 5] {
+    let (top, bottom) = theme.background;
+    [theme.color, top, bottom, theme.outline_color(), theme.border_color()]
+}
+
+/// Choosing a colour for a border is reason enough to show it.
+fn paint_border(border: &mut Border, color: u32, width: f32) {
+    border.color = Some(color);
+    if border.width == 0.0 {
+        border.width = width;
+    }
+}
+
 impl ThemeEditor {
     pub fn new(theme: Theme, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let name = cx.new(|cx| InputState::new(window, cx).default_value(theme.name.clone()));
         let font = fonts(&theme.family, window, cx);
-        let values = [theme.color, theme.background.0, theme.background.1];
-        let colors = values.map(|value| {
+        let colors = colors_of(&theme).map(|value| {
             cx.new(|cx| ColorPickerState::new(window, cx).default_value(rgb(value)))
         });
         let mut subscriptions = vec![
@@ -61,14 +79,20 @@ impl ThemeEditor {
             }),
         ];
         for (index, color) in colors.iter().enumerate() {
-            subscriptions.push(cx.subscribe(color, move |this, _, event, cx| {
+            subscriptions.push(cx.subscribe_in(color, window, move |this, _, event, window, cx| {
                 if let ColorPickerEvent::Change(Some(color)) = event {
                     let color = to_rgb(*color);
                     this.change(cx, |theme| match index {
                         0 => theme.color = color,
                         1 => theme.background.0 = color,
-                        _ => theme.background.1 = color,
+                        2 => theme.background.1 = color,
+                        3 => paint_border(&mut theme.outline, color, 2.0),
+                        _ => paint_border(&mut theme.border, color, 8.0),
                     });
+                    // Borders nobody chose a colour for follow the text.
+                    if index == 0 {
+                        this.show_colors(3, window, cx);
+                    }
                 }
             }));
         }
@@ -79,6 +103,13 @@ impl ThemeEditor {
         change(&mut self.theme);
         cx.emit(ThemeChanged(self.theme.clone()));
         cx.notify();
+    }
+
+    /// Shows the colours of the theme from this one on.
+    fn show_colors(&self, from: usize, window: &mut Window, cx: &mut Context<Self>) {
+        for (picker, value) in self.colors.iter().zip(colors_of(&self.theme)).skip(from) {
+            picker.update(cx, |picker, cx| picker.set_value(rgb(value), window, cx));
+        }
     }
 
     fn look(&mut self, look: Look, window: &mut Window, cx: &mut Context<Self>) {
@@ -97,11 +128,8 @@ impl ThemeEditor {
         self.font.update(cx, |font, cx| {
             font.set_selected_value(&theme.family.clone().into(), window, cx)
         });
-        let values = [theme.color, theme.background.0, theme.background.1];
-        for (picker, value) in self.colors.iter().zip(values) {
-            picker.update(cx, |picker, cx| picker.set_value(rgb(value), window, cx));
-        }
         self.theme = theme;
+        self.show_colors(0, window, cx);
         cx.notify();
     }
 }
@@ -161,6 +189,28 @@ impl Render for ThemeEditor {
                     .child(button("theme-shadow", None, "Shadow", theme.shadow).on_click(
                         cx.listener(|this, _, _, cx| this.change(cx, |t| t.shadow = !t.shadow)),
                     )),
+            )
+            .child(
+                line("Text border")
+                    .child(step("outline-less", "−", |t| {
+                        t.outline.width = (t.outline.width - 1.0).max(0.0)
+                    }))
+                    .child(div().w_8().text_center().child(format!("{:.0}", theme.outline.width)))
+                    .child(step("outline-more", "+", |t| {
+                        t.outline.width = (t.outline.width + 1.0).min(10.0)
+                    }))
+                    .child(ColorPicker::new(&self.colors[3])),
+            )
+            .child(
+                line("Slide border")
+                    .child(step("border-less", "−", |t| {
+                        t.border.width = (t.border.width - 2.0).max(0.0)
+                    }))
+                    .child(div().w_8().text_center().child(format!("{:.0}", theme.border.width)))
+                    .child(step("border-more", "+", |t| {
+                        t.border.width = (t.border.width + 2.0).min(40.0)
+                    }))
+                    .child(ColorPicker::new(&self.colors[4])),
             )
             .children(theme.media.as_ref().map(|media| {
                 let name = media.path.file_name().unwrap_or_default().to_string_lossy();

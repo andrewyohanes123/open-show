@@ -135,7 +135,7 @@ impl SongEditor {
         let area = words_in(slides[0].words_area(&theme, ratio), ratio);
         let editor = cx.new(|cx| {
             let mut editor = RichEditor::new(Document::default(), theme.text(), area, cx);
-            editor.shadow = theme.shadow;
+            (editor.shadow, editor.outline) = (theme.shadow, theme.letters());
             editor
         });
         let ruler = cx.new(|cx| Ruler::new(editor.clone(), cx));

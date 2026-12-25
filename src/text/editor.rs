@@ -90,6 +90,7 @@ pub struct RichEditor {
     /// Matches how the slide shows this text.
     area: TextArea,
     pub shadow: bool,
+    pub outline: Option<(f32, u32)>,
     zoom: f32,
     layout: Layout,
     shrink: f32,
@@ -125,6 +126,7 @@ impl RichEditor {
             defaults,
             area,
             shadow: false,
+            outline: None,
             zoom: 1.0,
             layout: Layout::default(),
             shrink: 1.0,
@@ -702,8 +704,8 @@ impl Element for EditorElement {
         window.handle_input(&focus, ElementInputHandler::new(bounds, self.0.clone()), cx);
 
         let editor = self.0.read(cx);
-        let (document, defaults, zoom, shadow) =
-            (editor.document.clone(), editor.defaults.clone(), editor.zoom, editor.shadow);
+        let (document, defaults) = (editor.document.clone(), editor.defaults.clone());
+        let (zoom, shadow, outline) = (editor.zoom, editor.shadow, editor.outline);
         let (range, head, marked) = (editor.selection(), editor.head, editor.marked.clone());
         let accent = rgb(crate::ui::palette::DARK.accent);
         let rect = |x0: f32, x1: f32, y: f32, height: f32| {
@@ -738,7 +740,7 @@ impl Element for EditorElement {
             }
         }
         let brightness = Brightness::default();
-        let placement = Placement { origin: bounds.origin, zoom, shrink, shadow, brightness };
+        let placement = Placement { origin: bounds.origin, zoom, shrink, shadow, outline, brightness };
         paint_layout(&document, layout, &defaults, placement, window, cx);
         if let Some(marked) = marked {
             for (from, to, y, height) in highlight(&marked, window) {

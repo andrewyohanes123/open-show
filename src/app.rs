@@ -19,9 +19,9 @@ use crate::{
         player::Player,
         tone::{self, Brightness, Tone},
     },
-    object::Content,
+    object::{Content, Object},
     slide::{Ratio, Slide, Theme, playing, playing_tone},
-    text::model::{Align, Document},
+    text::model::{Align, Document, SpanStyle},
 };
 use anyhow::{Context as _, Result};
 use gpui_kit::{App, AppContext as _, Context, Entity, Task};
@@ -40,6 +40,9 @@ const LINES_PER_SLIDE: usize = 6;
 /// How long a song is on the screen before the usage report counts it, so
 /// that passing over songs on the way to another one leaves no trace.
 const COUNTED_AFTER: Duration = Duration::from_secs(10);
+
+/// Each step keeps a copy of the schedule, so there has to be an end.
+const UNDO_STEPS: usize = 20;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -188,18 +191,50 @@ impl Item {
         if old.as_ref() == Some(&self.theme.family) {
             return;
         }
-        for slide in &mut self.slides {
-            let boxes = slide.objects.iter_mut().filter_map(|object| match &mut object.content {
-                Content::Text { document, .. } => Some(document),
-                _ => None,
-            });
-            let documents = boxes.chain([&mut slide.document]);
-            for paragraph in documents.flat_map(|document| &mut document.paragraphs) {
-                for span in paragraph.spans.iter_mut().filter(|span| span.style.family == old) {
-                    span.style.family = None;
-                }
-            }
+        for style in self.styles_mut().filter(|style| style.family == old) {
+            style.family = None;
         }
+    }
+
+    /// The looks of all words, those in text boxes included.
+    fn styles_mut(&mut self) -> impl Iterator<Item = &mut SpanStyle> {
+        self.slides
+            .iter_mut()
+            .flat_map(|slide| {
+                let boxes = slide.objects.iter_mut().filter_map(|object| {
+                    match &mut object.content {
+                        Content::Text { document, .. } => Some(document),
+                        _ => None,
+                    }
+                });
+                boxes.chain([&mut slide.document])
+            })
+            .flat_map(|document| &mut document.paragraphs)
+            .flat_map(|paragraph| &mut paragraph.spans)
+            .map(|span| &mut span.style)
+    }
+
+    /// Whether some words have a colour of their own, which no theme changes.
+    pub fn has_own_colors(&self) -> bool {
+        let mut documents = self.slides.iter().flat_map(|slide| {
+            slide.objects.iter().filter_map(Object::document).chain([&slide.document])
+        });
+        documents.any(|document| {
+            let mut spans = document.paragraphs.iter().flat_map(|paragraph| &paragraph.spans);
+            spans.any(|span| span.style.color.is_some())
+        })
+    }
+
+    /// Lets all words have the colour of the theme.
+    pub fn use_theme_colors(&mut self) {
+        for style in self.styles_mut() {
+            style.color = None;
+        }
+    }
+
+    /// Pictures and imported slides bring a look that no theme replaces.
+    pub fn has_own_look(&self) -> bool {
+        self.slides.iter().any(|slide| slide.media.is_some())
     }
 
     /// Whether the editor can open it; pictures and videos have no words.
@@ -356,6 +391,21 @@ struct Airing {
     timer: Option<Task<()>>,
 }
 
+/// All that a change to several items at once may have replaced.
+#[derive(PartialEq)]
+struct Looks {
+    schedule: Vec<Item>,
+    preview: Option<Item>,
+    live: Option<Item>,
+}
+
+/// One change of that kind.
+struct Undo {
+    name: &'static str,
+    before: Looks,
+    after: Looks,
+}
+
 pub struct AppState {
     pub db: Database,
     pub schedule: Vec<Item>,
@@ -372,6 +422,8 @@ pub struct AppState {
     pub screen: Screen,
     pub themes: Vec<Theme>,
     pub theme: usize,
+    /// The last one comes at the end.
+    undo: Vec<Undo>,
     /// Text running along the bottom of the live screen.
     pub message: Option<String>,
     /// A child's number shown in the corner to call their parents.
@@ -542,14 +594,12 @@ impl AppState {
         slide
     }
 
-    /// The look of an item on one screen. Pictures and imported slides bring
-    /// their own look, so a screen's theme does not apply to them.
+    /// The look of an item on one screen, which may have a theme of its own.
     pub fn theme_on(&self, setup: &ScreenSetup, item: &Item) -> Theme {
-        let own_look = item.slides.iter().any(|slide| slide.media.is_some());
         setup
             .theme
             .as_ref()
-            .filter(|_| !own_look)
+            .filter(|_| !item.has_own_look())
             .and_then(|name| self.themes.iter().find(|theme| theme.name == *name))
             .unwrap_or(&item.theme)
             .clone()
@@ -631,6 +681,97 @@ impl AppState {
         }
     }
 
+    /// Gives every item in the schedule the current theme, except for those
+    /// that bring their own look. Returns how many have it now.
+    pub fn use_theme_for_all(&mut self) -> usize {
+        let theme = self.current_theme().clone();
+        let all: Vec<usize> = (0..self.schedule.len())
+            .filter(|index| !self.schedule[*index].has_own_look())
+            .collect();
+        self.restyle("theme for all items", &all, |item| item.set_theme(theme.clone()));
+        all.len()
+    }
+
+    /// Lets the words of an entry have the colours of its theme.
+    pub fn use_theme_colors(&mut self, index: usize) {
+        self.restyle("theme colours", &[index], Item::use_theme_colors);
+    }
+
+    /// Changes the look of entries, and of what is prepared or on the screens
+    /// of them. As with themes, Studio mode leaves the screens alone.
+    fn restyle(&mut self, name: &'static str, entries: &[usize], change: impl Fn(&mut Item)) {
+        let before = self.looks();
+        let selected = self.selected().filter(|index| entries.contains(index));
+        let live = self.live_entry().filter(|index| entries.contains(index));
+        let live = self.live.as_mut().filter(|_| live.is_some() && !self.prefs.studio);
+        let preview = self.preview.as_mut().filter(|_| selected.is_some() && self.prefs.studio);
+        for item in preview.into_iter().chain(live).map(|cue| &mut cue.item) {
+            change(item);
+        }
+        for index in entries {
+            if let Some(item) = self.schedule.get_mut(*index) {
+                change(item);
+            }
+        }
+        let after = self.looks();
+        if after != before {
+            // What was done otherwise in between cannot be taken back, and
+            // neither can anything before that.
+            if self.undo.last().is_some_and(|last| last.after.schedule != before.schedule) {
+                self.undo.clear();
+            }
+            self.undo.push(Undo { name, before, after });
+            if self.undo.len() > UNDO_STEPS {
+                self.undo.remove(0);
+            }
+        }
+    }
+
+    fn looks(&self) -> Looks {
+        let item = |cue: &Option<Cue>| cue.as_ref().map(|cue| cue.item.clone());
+        Looks {
+            schedule: self.schedule.clone(),
+            preview: item(&self.preview),
+            live: item(&self.live),
+        }
+    }
+
+    /// What can be taken back. Nothing once the schedule has changed again, or
+    /// that change would be lost with it.
+    pub fn undoable(&self) -> Option<&'static str> {
+        let undo = self.undo.last()?;
+        (undo.after.schedule == self.schedule).then_some(undo.name)
+    }
+
+    pub fn undo_looks(&mut self) {
+        if self.undoable().is_none() {
+            return;
+        }
+        let Some(Undo { before, after, .. }) = self.undo.pop() else { return };
+        self.schedule = before.schedule;
+        let live = self.live.as_mut().filter(|_| !self.prefs.studio);
+        let cues = [(self.preview.as_mut(), before.preview, after.preview), (live, before.live, after.live)];
+        for (cue, before, after) in cues {
+            // Something else may be there by now.
+            if let (Some(cue), Some(before)) = (cue, before)
+                && Some(&cue.item) == after.as_ref()
+            {
+                cue.item = before;
+            }
+        }
+    }
+
+    /// Gives other themes the text and borders of the current one, and with
+    /// them every item that uses those.
+    pub fn copy_style(&mut self, to: &[usize], colors: bool) {
+        let from = self.current_theme().clone();
+        for &index in to {
+            if let Some(theme) = self.themes.get(index).filter(|_| index != self.theme) {
+                self.change_theme(index, theme.styled_like(&from, colors));
+            }
+        }
+    }
+
     /// Adds a theme under a name no other theme has, and selects it.
     pub fn add_theme(&mut self, mut theme: Theme) {
         theme.name = self.free_theme_name(&theme.name, None);
@@ -687,6 +828,7 @@ impl AppState {
             screen: Screen::default(),
             themes: Theme::presets(),
             theme: 0,
+            undo: Vec::new(),
             message: None,
             nursery: None,
             stage_message: None,
@@ -935,8 +1077,9 @@ mod tests {
     use crate::{
         import::ImportedVerse,
         media::MediaKind,
-        object::{Frame, Object},
-        text::model::{Span, SpanStyle, Vertical},
+        object::Frame,
+        slide::Border,
+        text::model::{Span, Vertical},
     };
 
     fn song() -> Song {
@@ -1305,6 +1448,123 @@ mod tests {
         assert_eq!(item.slides, slides);
         item.set_theme(theme("Verdana"));
         assert_eq!(item.slides, [slide(None, Some("Georgia")), slide(None, None)]);
+    }
+
+    #[test]
+    fn one_theme_for_all_items_can_be_taken_back() {
+        for studio in [false, true] {
+            let mut state = state();
+            state.prefs.studio = studio;
+            let picture = Media::new("/tmp/one.png".into(), MediaKind::Image);
+            for item in [
+                Item::from_song(&song(), &state.themes[0]),
+                Item::from_media("Picture".into(), Kind::Media, vec![picture]),
+                Item::from_song(&song(), &state.themes[1]),
+            ] {
+                state.add(item);
+            }
+            state.select(2);
+            state.go_live();
+            let (before, live) = (state.schedule.clone(), state.live.clone());
+            assert_eq!(state.undoable(), None);
+
+            state.theme = 3;
+            assert_eq!(state.use_theme_for_all(), 2);
+            let names: Vec<&str> = state.schedule.iter().map(|i| i.theme.name.as_str()).collect();
+            // A picture keeps its black bars.
+            assert_eq!(names, ["Paper", "", "Paper"]);
+            let shown = state.live.as_ref().unwrap().item.theme.name.as_str();
+            assert_eq!(shown, if studio { "Lagoon" } else { "Paper" });
+            if studio {
+                assert_eq!(state.preview.as_ref().unwrap().item.theme.name, "Paper");
+            }
+
+            assert!(state.undoable().is_some());
+            state.undo_looks();
+            assert_eq!((&state.schedule, &state.live), (&before, &live));
+            assert_eq!(state.undoable(), None);
+
+            // Taking it back must not take back what was done since.
+            state.use_theme_for_all();
+            state.remove(0);
+            assert_eq!(state.undoable(), None);
+            state.undo_looks();
+            assert_eq!(state.schedule.len(), 2);
+        }
+    }
+
+    #[test]
+    fn a_live_song_from_the_library_is_not_part_of_the_schedule() {
+        let mut state = state();
+        state.add(Item::from_song(&song(), &Theme::default()));
+        state.show(Item::from_song(&song(), &Theme::default()));
+        state.go_live();
+        state.theme = 3;
+        assert_eq!(state.use_theme_for_all(), 1);
+        assert_eq!(state.live.as_ref().unwrap().item.theme.name, "Dusk");
+    }
+
+    #[test]
+    fn words_can_have_the_colours_of_the_theme_again() {
+        let coloured = |text: &str| {
+            let mut document = Document::from_plain(text);
+            let style = SpanStyle { color: Some(0xff0000), size: Some(30.0), ..SpanStyle::default() };
+            document.paragraphs[0].spans = vec![Span { len: text.len(), style }];
+            document
+        };
+        let mut slide = Slide { document: coloured("Heading"), ..Slide::default() };
+        let content = Content::Text { document: coloured("Box"), vertical: Vertical::Top };
+        slide.add(Object::new(Frame::new(0.0, 0.0, 100.0, 50.0), content));
+        let mut state = state();
+        state.add(Item::from_song(&song(), &Theme::default()));
+        state.add(Item::from_deck("Deck", vec![slide], &Theme::default()));
+        assert!(!state.schedule[0].has_own_colors() && state.schedule[1].has_own_colors());
+        state.select(1);
+
+        state.use_theme_colors(1);
+        let item = &state.schedule[1];
+        assert!(!item.has_own_colors());
+        // Nothing but the colour changes, and the screens follow.
+        assert_eq!(item.slides[0].document.paragraphs[0].spans[0].style.size, Some(30.0));
+        assert_eq!(state.live.as_ref().unwrap().item, *item);
+        state.undo_looks();
+        assert!(state.schedule[1].has_own_colors());
+        assert!(state.live.as_ref().unwrap().item.has_own_colors());
+
+        // Several changes are taken back one by one.
+        let before = state.schedule.clone();
+        state.theme = 3;
+        state.use_theme_for_all();
+        state.use_theme_colors(1);
+        assert_eq!(state.undoable(), Some("theme colours"));
+        state.undo_looks();
+        assert_eq!(state.undoable(), Some("theme for all items"));
+        state.undo_looks();
+        assert_eq!((&state.schedule, state.undoable()), (&before, None));
+    }
+
+    #[test]
+    fn a_style_is_copied_without_name_or_background() {
+        let mut state = state();
+        state.add(Item::from_song(&song(), &state.themes[3]));
+        let paper = state.themes[3].clone();
+        let outline = Border { width: 3.0, color: None };
+        let border = Border { width: 12.0, color: Some(0xffcc00) };
+        state.themes[0] = Theme { size: 70.0, outline, border, ..state.themes[0].clone() };
+        // Its own number among them does no harm.
+        state.copy_style(&[0, 3], false);
+        let copy = &state.themes[3];
+        assert_eq!((copy.name.as_str(), copy.background), ("Paper", paper.background));
+        assert_eq!((copy.size, copy.outline.width, copy.border.width), (70.0, 3.0, 12.0));
+        // Dark words keep their colour, and get a light line around them.
+        assert_eq!((copy.color, copy.outline_color(), copy.border.color), (paper.color, 0xffffff, None));
+        assert_eq!(state.schedule[0].theme, *copy);
+        assert_eq!(state.themes[1], Theme::presets()[1]);
+
+        state.copy_style(&[3], true);
+        let copy = &state.themes[3];
+        assert_eq!((copy.color, copy.outline_color(), copy.border_color()), (0xffffff, 0, 0xffcc00));
+        assert_eq!((state.theme, copy.background), (0, paper.background));
     }
 
     #[test]

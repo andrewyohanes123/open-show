@@ -79,8 +79,9 @@ fn menus(appearance: Appearance, prefs: &Preferences) -> Vec<Menu> {
         menu("Schedule", &[
             &[NextItem, PreviousItem],
             &[EditItem, RemoveItem],
+            &[ThemeForAll, ThemeColors, UndoLook],
         ]),
-        menu("Create", &[&[NewSong, NewPresentation, ThemesFromFiles]]),
+        menu("Create", &[&[NewSong, NewPresentation, ThemesFromFiles], &[CopyStyle]]),
         menu("Live", &[
             &[GoLive],
             &[ClearText, Black, Logo],
@@ -160,6 +161,17 @@ impl Shell {
                 if let Some(index) = self.state.read(cx).selected() {
                     self.change(cx, |state| state.remove(index));
                 }
+            }
+            ThemeForAll => self.use_theme_for_all(cx),
+            ThemeColors => {
+                if let Some(index) = self.state.read(cx).selected() {
+                    self.use_theme_colors(index, cx);
+                }
+            }
+            UndoLook => self.undo_looks(cx),
+            CopyStyle => {
+                let dialog = Overlay::CopyStyle { chosen: Vec::new(), colors: true };
+                self.open_overlay(dialog, window, cx);
             }
             Alerts => self.open_alerts(self.alert_target, window, cx),
             LiveMessage => self.open_alerts(AlertTarget::Live, window, cx),
@@ -474,7 +486,29 @@ impl Shell {
             .px_3()
             .text_xs()
             .text_color(rgb(palette().muted))
-            .child(div().flex_1().min_w_0().truncate().children(status))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .child(div().min_w_0().truncate().children(status))
+                    .children(state.undoable().map(|name| {
+                        div()
+                            .id("undo-look")
+                            .flex()
+                            .flex_none()
+                            .items_center()
+                            .gap_1()
+                            .cursor_pointer()
+                            .text_color(rgb(palette().accent))
+                            .tooltip(command_tip(Command::UndoLook, cx))
+                            .child(icon("undo-2").size_3().text_color(rgb(palette().accent)))
+                            .child(format!("Undo {name}"))
+                            .on_click(Self::runs(Command::UndoLook, cx))
+                    })),
+            )
             .children(playback_error.map(|error| {
                 div().max_w(sized(400.0)).truncate().text_color(rgb(palette().live)).child(error)
             }))
@@ -510,6 +544,9 @@ impl Shell {
             Overlay::LeaveEditor(path) => self.leave_editor_dialog(path, cx).into_any_element(),
             Overlay::Bible(form) => self.bible_dialog(form, cx).into_any_element(),
             Overlay::RemoveBible(bible) => self.remove_bible_dialog(bible, cx).into_any_element(),
+            Overlay::CopyStyle { chosen, colors } => {
+                self.copy_style_dialog(chosen, *colors, cx).into_any_element()
+            }
         })
     }
 }

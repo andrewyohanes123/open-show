@@ -7,6 +7,7 @@ mod home;
 mod schedule_file;
 mod session;
 mod stages;
+mod themes;
 
 use super::{
     commands::{self, Command, Keys, Run, Scope, key_name},
@@ -52,6 +53,7 @@ use bibles::BibleForm;
 use chrome::Jump;
 use home::{Home, OpenRecent};
 use schedule_file::{Next, Saving};
+use themes::theme_tile;
 use std::{ops::Range, path::PathBuf};
 
 const SEARCH_LIMIT: u32 = 200;
@@ -133,6 +135,8 @@ enum Overlay {
     Bible(Box<BibleForm>),
     /// Asks before a Bible is removed.
     RemoveBible(Bible),
+    /// Themes that get the style of the current one, and whether its colours, too.
+    CopyStyle { chosen: Vec<usize>, colors: bool },
 }
 
 pub struct Shell {
@@ -1147,6 +1151,14 @@ impl Shell {
                                     this.edit_entry(index, window, cx)
                                 })))
                         })
+                        .when(item.has_own_colors(), |this| {
+                            let tip = "Use the colour of the theme for all words";
+                            this.child(small(icon_button(("colors", index), "palette", tip, false))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.use_theme_colors(index, cx)
+                                })))
+                        })
                         .child(
                             small(icon_button(("remove", index), "x", "Remove from the schedule", false))
                                 .on_click(cx.listener(move |this, _, _, cx| {
@@ -1556,23 +1568,7 @@ impl Shell {
         let state = self.state.read(cx);
         let several = state.themes.len() > 1;
         let tiles = state.themes.iter().enumerate().map(|(index, theme)| {
-            let slide = crate::slide::Slide {
-                document: crate::text::model::Document::from_plain("Sample text"),
-                ..Default::default()
-            };
-            let current = state.theme == index;
-            div()
-                .id(("theme", index))
-                .w(sized(state.ratio.width_at(TILE)))
-                .cursor_pointer()
-                .child(
-                    div()
-                        .h(sized(TILE))
-                        .border_2()
-                        .border_color(rgb(if current { palette().accent } else { palette().line }))
-                        .child(slide_view(Some(slide), theme.clone(), state.ratio)),
-                )
-                .child(div().pt_1().text_sm().truncate().child(theme.name.clone()))
+            theme_tile(("theme", index), theme.clone(), state.ratio, state.theme == index)
                 .on_click(cx.listener(move |this, _, window, cx| {
                     window.focus(&this.focus, cx);
                     this.configure(window, cx, |state| state.choose_theme(index))
@@ -1591,9 +1587,18 @@ impl Shell {
                         div()
                             .flex()
                             .flex_none()
+                            .flex_wrap()
                             .gap_1()
                             .px_2()
                             .pb_2()
+                            .child(button("theme-for-all", Some("list-checks"), "Use for all items", false)
+                                .tooltip(tip_of("Give every item in the schedule this theme"))
+                                .on_click(Self::runs(Command::ThemeForAll, cx)))
+                            .when(several, |this| {
+                                this.child(button("copy-style", Some("paintbrush"), "Copy style", false)
+                                    .tooltip(command_tip(Command::CopyStyle, cx))
+                                    .on_click(Self::runs(Command::CopyStyle, cx)))
+                            })
                             .child(button("file-themes", Some("image-plus"), "New from picture or video", false)
                                 .on_click(Self::runs(Command::ThemesFromFiles, cx)))
                             .child(button("copy-theme", Some("copy-plus"), "Duplicate", false)

@@ -144,7 +144,26 @@ pub struct Placement {
     pub zoom: f32,
     pub shrink: f32,
     pub shadow: bool,
+    /// Width in slide points and colour of a line around the letters.
+    pub outline: Option<(f32, u32)>,
     pub brightness: Brightness,
+}
+
+/// Steps from a letter to its copies that together make a line around it.
+/// GPUI has no such line of its own.
+fn around(radius: f32) -> impl Iterator<Item = Point<Pixels>> {
+    // A multiple of four, for the same width on every side.
+    let steps = (std::f32::consts::TAU * radius / 1.5).ceil() as usize;
+    let steps = steps.clamp(8, 32).next_multiple_of(4);
+    // Thin strokes would leave a gap inside a wide line.
+    let rings = if radius > 3.0 { 2 } else { 1 };
+    (1..=rings).flat_map(move |ring| {
+        let reach = radius * ring as f32 / rings as f32;
+        (0..steps).map(move |step| {
+            let angle = std::f32::consts::TAU * step as f32 / steps as f32;
+            point(px(angle.cos() * reach), px(angle.sin() * reach))
+        })
+    })
 }
 
 pub fn paint_layout(
@@ -155,57 +174,94 @@ pub fn paint_layout(
     window: &mut Window,
     cx: &mut App,
 ) {
-    let Placement { origin, zoom, shrink, shadow, brightness } = placement;
-    for line in &layout.lines {
-        let text = &document.paragraphs[line.paragraph].text;
-        // Spaces at the end of a line hang outside it and stay invisible.
-        let words = |fragment: &Fragment| !text[fragment.range.clone()].trim().is_empty();
-        let shown = line.fragments.iter().rposition(words).map_or(0, |last| last + 1);
-        for fragment in &line.fragments[..shown] {
-            let piece = &text[fragment.range.clone()];
-            let blank = piece.trim().is_empty();
-            if blank && !fragment.style.underline {
-                continue;
+    let Placement { origin, zoom, shrink, shadow, outline, brightness } = placement;
+    // Everything under the letters comes first, or it would cover the letters
+    // before it.
+    let passes = if shadow || outline.is_some() { &[true, false][..] } else { &[false] };
+    for &under in passes {
+        for line in &layout.lines {
+            let text = &document.paragraphs[line.paragraph].text;
+            // Spaces at the end of a line hang outside it and stay invisible.
+            let words = |fragment: &Fragment| !text[fragment.range.clone()].trim().is_empty();
+            let shown = line.fragments.iter().rposition(words).map_or(0, |last| last + 1);
+            for fragment in &line.fragments[..shown] {
+                let piece = &text[fragment.range.clone()];
+                let blank = piece.trim().is_empty();
+                if blank && (under || !fragment.style.underline) {
+                    continue;
+                }
+                let size = defaults.size_of(&fragment.style) * shrink * zoom;
+                let height = size * LINE_SPACING;
+                let at = origin
+                    + point(
+                        px(fragment.x * zoom),
+                        // Mixed sizes on one line share its bottom edge.
+                        px((line.y + line.height) * zoom - height),
+                    );
+                let color = rgb(brightness.of_words(defaults.color_of(&fragment.style))).into();
+                if blank {
+                    // Justified gaps are wider than the spaces inside them.
+                    let thickness = px((size / 16.0).max(1.0));
+                    let bounds = Bounds::new(
+                        at + point(px(0.0), px(height * 0.86)),
+                        size_of(fragment.width * zoom, thickness),
+                    );
+                    window.paint_quad(fill(bounds, color));
+                    continue;
+                }
+                let piece = piece.trim_end_matches('\t');
+                let font = defaults.font_of(&fragment.style);
+                let mut paint = |line: &ShapedLine, at: Point<Pixels>, window: &mut Window| {
+                    let _ = line.paint(at, px(height), TextAlign::Left, None, window, cx);
+                };
+                if !under {
+                    let shaped = shape(window, piece, size, font, color, fragment.style.underline);
+                    paint(&shaped, at, window);
+                    continue;
+                }
+                let radius = outline.map_or(0.0, |(width, _)| (width * shrink * zoom).max(0.5));
+                if shadow {
+                    let offset = px((size * 0.045).max(0.5) + radius);
+                    let under =
+                        shape(window, piece, size, font.clone(), black().opacity(0.6), false);
+                    paint(&under, at + point(offset, offset), window);
+                }
+                if let Some((_, color)) = outline {
+                    let color = rgb(brightness.of_words(color)).into();
+                    let line = shape(window, piece, size, font, color, fragment.style.underline);
+                    for step in around(radius) {
+                        paint(&line, at + step, window);
+                    }
+                }
             }
-            let size = defaults.size_of(&fragment.style) * shrink * zoom;
-            let height = size * LINE_SPACING;
-            let at = origin
-                + point(
-                    px(fragment.x * zoom),
-                    // Mixed sizes on one line share its bottom edge.
-                    px((line.y + line.height) * zoom - height),
-                );
-            let color = rgb(brightness.of_words(defaults.color_of(&fragment.style))).into();
-            if blank {
-                // Justified gaps are wider than the spaces inside them.
-                let thickness = px((size / 16.0).max(1.0));
-                let bounds = Bounds::new(
-                    at + point(px(0.0), px(height * 0.86)),
-                    size_of(fragment.width * zoom, thickness),
-                );
-                window.paint_quad(fill(bounds, color));
-                continue;
-            }
-            let piece = piece.trim_end_matches('\t');
-            let font = defaults.font_of(&fragment.style);
-            if shadow {
-                let offset = px((size * 0.045).max(0.5));
-                let under = shape(window, piece, size, font.clone(), black().opacity(0.6), false);
-                let _ = under.paint(
-                    at + point(offset, offset),
-                    px(height),
-                    TextAlign::Left,
-                    None,
-                    window,
-                    cx,
-                );
-            }
-            let shaped = shape(window, piece, size, font, color, fragment.style.underline);
-            let _ = shaped.paint(at, px(height), TextAlign::Left, None, window, cx);
         }
     }
 }
 
 fn size_of(width: f32, height: Pixels) -> Size<Pixels> {
     size(px(width), height)
+}
+
+#[cfg(test)]
+mod tests {
+    // Named imports: GPUI's glob would shadow the built-in `#[test]`.
+    use super::around;
+
+    #[test]
+    fn a_line_around_letters_is_closed_at_any_width() {
+        for radius in [0.5_f32, 2.0, 6.0, 16.0] {
+            let steps: Vec<(f32, f32)> =
+                around(radius).map(|step| (step.x.into(), step.y.into())).collect();
+            let far = |(x, y): &(f32, f32)| x.hypot(*y);
+            assert!(steps.iter().all(|step| far(step) <= radius + 0.01), "{radius}");
+            let outer: Vec<_> = steps.iter().filter(|step| far(step) > radius - 0.01).collect();
+            assert!((8..=32).contains(&outer.len()), "{radius}");
+            // No side is left out.
+            for side in [(1.0, 0.0), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0)] {
+                let reach = |(x, y): &&(f32, f32)| x * side.0 + y * side.1;
+                let most = outer.iter().map(reach).fold(0.0, f32::max);
+                assert!(most > radius * 0.97, "{radius} {side:?}");
+            }
+        }
+    }
 }

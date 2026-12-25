@@ -17,7 +17,7 @@ A presentation app for worship services. It takes songs, Bible verses, media and
 - **Songs** with search by title, number or words, and an editor with alignment, indents, tab stops and a ruler.
 - **Bible verses** in one or two translations at a time, and import of whole translations in eight formats.
 - **Presentations** with text boxes, pictures and shapes on a canvas you can zoom, and PowerPoint import.
-- **Themes** with moving backgrounds. Make your own from any picture or video.
+- **Themes** with moving backgrounds and borders. Make your own from any picture or video, and use one for the whole schedule with a click.
 - **Schedules in one file**, with their themes, pictures and videos, that open with a double click on any computer.
 - **Keyboard shortcuts** much like EasyWorship's, which you can change.
 - **Light and dark mode**, or the same as the computer.
@@ -98,6 +98,13 @@ A saved schedule is one `.openshow` file with everything in it: the songs and sl
 
 Click a theme in the **Themes** tab to use it for the selected item and for whatever you add next. Beside the list you change its font, size and colours, which reaches every item that uses it. In Live mode the screens follow at once, in Studio mode only the preview does. Words given a font of their own in the editor keep it.
 
+- *Text border* draws a line around the letters, which keeps them readable on any background. *Slide border* draws one along the edge of the slide. Until you choose a colour for them, they take one that suits the text.
+- *Use for all items* gives the whole schedule the current theme. Pictures, videos and imported slides stay as they are.
+- *Copy style* gives other themes the font, size, margin, bold, shadow and borders of the current one, and its colours if you like. They keep their names and backgrounds.
+- The palette beside an item in the schedule appears when some of its words have a colour of their own. It lets them all have the colour of the theme.
+
+*Undo* in the status bar, or `Ctrl+Z`, takes back a theme for all items and the colours of an item, up to 20 steps, as long as the schedule was not changed in another way since.
+
 The font list shows the fonts of the computer. *Liberation Sans*, which has the measurements of Arial, comes with OpenShow, so choose it for a schedule that has to look the same on every computer.
 
 *New from picture or video* in the **Themes** tab makes a theme from each file you choose. OpenShow picks dark or light text and dims the picture just enough to keep the words readable. You can change both, and *Automatic* brings its choice back.
@@ -133,6 +140,7 @@ Most of these are EasyWorship 7's. The arrow keys are the other way round: left 
 |---|---|
 | `Ctrl+O` / `Ctrl+S` | Open / save schedule |
 | `Ctrl+Delete` | Remove the selected item |
+| `Ctrl+Z` | Undo the last theme change of items |
 | `Ctrl+N` | Open alerts |
 | `Ctrl+M` | New message on the live screen |
 | `Ctrl+F` | New message for the stage only |
