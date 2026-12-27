@@ -43,7 +43,7 @@ impl Place {
         }
     }
 
-    fn inserted(&mut self, index: usize) {
+    pub fn inserted(&mut self, index: usize) {
         if index < self.index || (self.on_entry && index == self.index) {
             self.index += 1;
         }

@@ -101,18 +101,110 @@ pub fn parse_reference(input: &str) -> Option<Reference> {
     // The book name may itself start with a digit, so look past it.
     let start = input.char_indices().skip(1).find(|(_, c)| c.is_ascii_digit())?.0;
     let name = squash(&input[..start]);
-    let numbers: Vec<u16> = input[start..]
-        .split(|c: char| !c.is_ascii_digit())
-        .filter(|part| !part.is_empty())
-        .map(|part| part.parse().ok())
-        .collect::<Option<_>>()?;
+    let numbers = numbers_in(&input[start..])?;
     let book = find_book(&name)?;
-    let chapter = *numbers.first()?;
-    let verses = numbers.get(1).map(|&first| {
-        let last = numbers.get(2).copied().unwrap_or(first);
-        (first, last.max(first))
-    });
-    Some(Reference { book, chapter, verses })
+    Some(Reference { book, chapter: *numbers.first()?, verses: range(&numbers[1..]) })
+}
+
+fn numbers_in(text: &str) -> Option<Vec<u16>> {
+    let parts = text.split(|c: char| !c.is_ascii_digit()).filter(|part| !part.is_empty());
+    parts.map(|part| part.parse().ok()).collect()
+}
+
+/// The verses from the first number to the second, if there is one.
+fn range(numbers: &[u16]) -> Option<(u16, u16)> {
+    let first = *numbers.first()?;
+    Some((first, numbers.get(1).map_or(first, |last| first.max(*last))))
+}
+
+/// What was typed as one passage or several, in that order.
+#[derive(Debug, Default, PartialEq)]
+pub struct Passages {
+    pub known: Vec<Reference>,
+    /// The first part that names no passage. Nothing after it was read.
+    pub unknown: Option<String>,
+}
+
+/// Parses "yoh 3:16,18; 1 kor 13:4-7" and similar. A part without a book goes
+/// on in the one before: with a chapter after a semicolon, or a verse of the
+/// same chapter after a comma.
+pub fn parse_passages(input: &str) -> Passages {
+    let mut passages = Passages::default();
+    for piece in input.split(';') {
+        for (index, part) in piece.split(',').map(str::trim).enumerate() {
+            if part.is_empty() {
+                continue;
+            }
+            if !part.contains(char::is_alphabetic)
+                && let Some(last) = passages.known.last().copied()
+                && let Some(numbers) = numbers_in(part).filter(|numbers| !numbers.is_empty())
+            {
+                if index == 0 || part.contains([':', '.']) {
+                    let (chapter, verses) = (numbers[0], range(&numbers[1..]));
+                    passages.known.push(Reference { chapter, verses, ..last });
+                    continue;
+                }
+                // The comma of "yoh 3,16" stands for a colon.
+                if last.verses.is_none() {
+                    passages.known.pop();
+                }
+                passages.known.push(Reference { verses: range(&numbers), ..last });
+                continue;
+            }
+            match parse_reference(part) {
+                Some(reference) => passages.known.push(reference),
+                None => {
+                    passages.unknown = Some(part.to_owned());
+                    return passages;
+                }
+            }
+        }
+    }
+    passages
+}
+
+/// The passages that single verses make up, with neighbours joined.
+pub fn passages_of<'a>(verses: impl IntoIterator<Item = &'a Verse>) -> Vec<Reference> {
+    let mut passages: Vec<Reference> = Vec::new();
+    for &Verse { book, chapter, verse, .. } in verses {
+        if let Some(Reference { verses: Some((_, end)), .. }) = passages
+            .last_mut()
+            .filter(|last| (last.book, last.chapter) == (book, chapter))
+            && *end + 1 == verse
+        {
+            *end = verse;
+        } else {
+            passages.push(Reference { book, chapter, verses: Some((verse, verse)) });
+        }
+    }
+    passages
+}
+
+/// "John 3:16,18; 4:2; 1 Corinthians 13:4-7".
+pub fn title_of(passages: &[Reference], language: &str) -> String {
+    let mut title = String::new();
+    let mut before: Option<&Reference> = None;
+    for passage in passages {
+        let Reference { book, chapter, verses } = passage;
+        let verses = verses.map(|(first, last)| match first == last {
+            true => first.to_string(),
+            false => format!("{first}-{last}"),
+        });
+        let same_book = before.is_some_and(|before| before.book == *book);
+        let same_chapter = same_book && before.is_some_and(|before| before.chapter == *chapter);
+        if let (true, Some(verses)) = (same_chapter, &verses) {
+            title += &format!(",{verses}");
+        } else {
+            title += if before.is_some() { "; " } else { "" };
+            if !same_book {
+                title += &format!("{} ", book_name(*book, language));
+            }
+            title += &chapter.to_string();
+            title += &verses.map(|verses| format!(":{verses}")).unwrap_or_default();
+        }
+        before = Some(passage);
+    }
+    title
 }
 
 /// The book a file calls by this name. Stricter than what the operator may
@@ -330,6 +422,45 @@ mod tests {
         assert_eq!(parse_reference("mzm 23").unwrap().book, 19);
         assert_eq!(parse_reference("grace"), None);
         assert_eq!(parse_reference("3:16"), None);
+    }
+
+    fn titled(input: &str) -> String {
+        let Passages { known, unknown } = parse_passages(input);
+        assert_eq!(unknown, None, "{input}");
+        title_of(&known, "eng")
+    }
+
+    #[test]
+    fn several_passages_are_typed_in_one_line() {
+        assert_eq!(titled("yoh 3:16"), "John 3:16");
+        assert_eq!(
+            titled("yoh 3:16; 1 kor 13:4-7; mzm 23:1"),
+            "John 3:16; 1 Corinthians 13:4-7; Psalms 23:1"
+        );
+        assert_eq!(titled("yoh 3:16,18-20, 30"), "John 3:16,18-20,30");
+        assert_eq!(titled("yoh 3:16; 4:2; 5"), "John 3:16; 4:2; 5");
+        assert_eq!(titled("yoh 3:16, 4:2, mat 5:3"), "John 3:16; 4:2; Matthew 5:3");
+        assert_eq!(titled("mzm 23; mzm 24;"), "Psalms 23; 24");
+        // As it was before there could be several.
+        assert_eq!(titled("yoh 3,16"), "John 3:16");
+        assert_eq!(titled("yoh 3,16-18"), "John 3:16-18");
+    }
+
+    #[test]
+    fn a_passage_nobody_knows_is_named() {
+        let typed = parse_passages("yoh 3:16; xyz 4; mzm 23");
+        assert_eq!((typed.known.len(), typed.unknown.as_deref()), (1, Some("xyz 4")));
+        // These are words to search for.
+        for words in ["grace", "faith, hope", "love; yoh 3:16", "3:16", ""] {
+            assert!(parse_passages(words).known.is_empty(), "{words}");
+        }
+    }
+
+    #[test]
+    fn neighbouring_verses_make_one_passage() {
+        let verse = |chapter, verse| Verse { book: 43, chapter, verse, text: String::new() };
+        let picked = [verse(3, 16), verse(3, 17), verse(3, 18), verse(3, 1), verse(4, 2)];
+        assert_eq!(title_of(&passages_of(&picked), "ind"), "Yohanes 3:16-18,1; 4:2");
     }
 
     #[test]

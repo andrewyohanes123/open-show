@@ -434,6 +434,25 @@ impl Shell {
         dialog(format!("Remove {}?", bible.abbreviation), 460.0, content)
     }
 
+    fn preview_picked(&mut self, cx: &mut Context<Self>) -> bool {
+        let verses = self.picked.rows.iter().filter_map(|row| self.verses.get(*row));
+        let passages = passages_of(verses);
+        !passages.is_empty() && self.preview_scripture(&passages, cx)
+    }
+
+    /// Adds the verses picked in the list or, without any, what is typed. As
+    /// words to search for are no passage, that may leave what was prepared.
+    fn add_passages(&mut self, cx: &mut Context<Self>) {
+        let picked = !self.picked.rows.is_empty();
+        if !(if picked { self.preview_picked(cx) } else { self.preview_reference(cx) }) {
+            return;
+        }
+        let cue = self.state.read(cx).preview.clone();
+        if let Some(cue) = cue.filter(|cue| cue.item.kind == Kind::Scripture) {
+            self.add_to_schedule(cue.item, cx);
+        }
+    }
+
     pub(super) fn verse_list(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let versions = self.bibles.iter().enumerate().map(|(index, bible)| {
             let id = bible.id;
@@ -533,6 +552,12 @@ impl Shell {
             .and_then(|id| self.bibles.iter().find(|bible| bible.id == *id))
             .map(|bible| bible.language.clone())
             .unwrap_or_default();
+        let (add, more) = match self.picked.rows.len() {
+            0 => ("Add passage".to_owned(), None),
+            1 => ("Add verse".to_owned(), Some("Ctrl + click picks more verses, Shift + click a range")),
+            count => (format!("Add {count} verses"), None),
+        };
+        let more = more.filter(|_| self.verses.len() > 1);
         let list = uniform_list(
             "verse-list",
             self.verses.len(),
@@ -540,25 +565,23 @@ impl Shell {
                 range
                     .filter_map(|index| this.verses.get(index).cloned().map(|verse| (index, verse)))
                     .map(|(index, verse)| {
-                        let reference = crate::db::bibles::Reference {
-                            book: verse.book,
-                            chapter: verse.chapter,
-                            verses: Some((verse.verse, verse.verse)),
-                        };
                         let place = format!(
                             "{} {}:{}",
                             book_name(verse.book, &language),
                             verse.chapter,
                             verse.verse
                         );
-                        row(("verse", index), false)
+                        row(("verse", index), this.picked.rows.contains(&index))
                             .child(div().w(sized(150.0)).flex_none().truncate()
                                 .text_color(rgb(palette().accent)).child(place))
                             .child(div().flex_1().min_w_0().truncate().child(verse.text))
                             .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
                                 window.focus(&this.focus, cx);
-                                this.preview_scripture(reference, cx);
-                                if event.click_count() == 2 {
+                                let (add, range) =
+                                    (event.modifiers().secondary(cx), event.modifiers().shift);
+                                this.picked.click(index, add, range);
+                                let shown = this.preview_picked(cx);
+                                if shown && event.click_count() == 2 && !add && !range {
                                     this.change(cx, AppState::go_live);
                                 }
                             }))
@@ -607,16 +630,21 @@ impl Shell {
                                     .max_w(sized(320.0))
                                     .child(Input::new(&self.verse_search)),
                             )
-                            .child(button("add-passage", Some("plus"), "Add passage", false)
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.preview_reference(cx);
-                                    let cue = this.state.read(cx).preview.clone();
-                                    if let Some(cue) = cue
-                                        && cue.item.kind == Kind::Scripture
-                                    {
-                                        this.add_to_schedule(cue.item, cx);
-                                    }
-                                })))
+                            .child(button("add-passage", Some("plus"), add, false)
+                                .tooltip(tip_of("Add this to the schedule as one item"))
+                                .on_click(cx.listener(|this, _, _, cx| this.add_passages(cx))))
+                            .when_some(more, |this, more| {
+                                this.child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .px_2()
+                                        .text_xs()
+                                        .text_color(rgb(palette().muted))
+                                        .child(more),
+                                )
+                            })
                             .child(button("import-bibles", Some("file-down"), "Import Bible", false)
                                 .ml_auto()
                                 .tooltip(tip_of(
@@ -641,6 +669,37 @@ impl Shell {
     }
 }
 
+/// The verses chosen in the list, in the order they were clicked.
+#[derive(Default)]
+pub(super) struct Picked {
+    rows: Vec<usize>,
+    /// Where a range starts.
+    from: usize,
+}
+
+impl Picked {
+    /// Chooses only this row or, to `add`, also this row or no longer. A
+    /// `range` goes from the row clicked before to this one.
+    fn click(&mut self, row: usize, add: bool, range: bool) {
+        if !add {
+            self.rows.clear();
+        }
+        if range {
+            for row in self.from.min(row)..=self.from.max(row) {
+                if !self.rows.contains(&row) {
+                    self.rows.push(row);
+                }
+            }
+            return;
+        }
+        self.from = row;
+        match self.rows.iter().position(|picked| *picked == row) {
+            Some(at) => _ = self.rows.remove(at),
+            None => self.rows.push(row),
+        }
+    }
+}
+
 /// 31,172 rather than 31172.
 fn grouped(number: usize) -> String {
     let digits = number.to_string();
@@ -656,7 +715,26 @@ fn grouped(number: usize) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::grouped;
+    use super::{Picked, grouped};
+
+    #[test]
+    fn verses_are_picked_like_files() {
+        let (plain, ctrl, shift) = ((false, false), (true, false), (false, true));
+        let mut picked = Picked::default();
+        let mut after = |row, (add, range)| {
+            picked.click(row, add, range);
+            picked.rows.clone()
+        };
+        assert_eq!(after(4, plain), [4]);
+        assert_eq!(after(1, ctrl), [4, 1]);
+        assert_eq!(after(7, ctrl), [4, 1, 7]);
+        assert_eq!(after(1, ctrl), [4, 7]);
+        assert_eq!(after(3, shift), [1, 2, 3]);
+        assert_eq!(after(0, shift), [0, 1], "it still starts at the same verse");
+        assert_eq!(after(5, plain), [5]);
+        assert_eq!(after(7, (true, true)), [5, 6, 7]);
+        assert_eq!(after(5, plain), [5]);
+    }
 
     #[test]
     fn long_numbers_are_grouped() {

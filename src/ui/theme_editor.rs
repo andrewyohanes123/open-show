@@ -10,8 +10,8 @@ use crate::{
     backgrounds::credit,
     media::{Media, adjust::Adjust, look::Look},
     motion::Motion,
-    slide::{Border, Theme},
-    text::model::SEMIBOLD,
+    slide::{Border, Ratio, Slide, Theme, slide_view},
+    text::model::{Document, SEMIBOLD},
 };
 use gpui_kit::{
     component::{
@@ -140,6 +140,29 @@ impl ThemeEditor {
         self.show_colors(0, window, cx);
         cx.notify();
     }
+}
+
+/// A theme as it looks on a slide of this height, with its name below.
+pub fn theme_tile(
+    id: impl Into<ElementId>,
+    theme: Theme,
+    (ratio, height): (Ratio, f32),
+    on: bool,
+) -> Stateful<Div> {
+    let slide = Slide { document: Document::from_plain("Sample text"), ..Slide::default() };
+    let name = theme.name.clone();
+    div()
+        .id(id)
+        .w(sized(ratio.width_at(height)))
+        .cursor_pointer()
+        .child(
+            div()
+                .h(sized(height))
+                .border_2()
+                .border_color(rgb(if on { palette().accent } else { palette().line }))
+                .child(slide_view(Some(slide), theme, ratio)),
+        )
+        .child(div().pt_1().text_sm().truncate().child(name))
 }
 
 /// One step of five percent more or less.

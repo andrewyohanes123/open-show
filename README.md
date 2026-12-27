@@ -51,7 +51,7 @@ On Windows, PowerPoint import uses LibreOffice, or Microsoft PowerPoint if Libre
 OpenShow starts with a home screen: the schedules you opened or saved last, *New schedule* and *Open a file*. Choose one with a click, or with the arrow keys and `Enter`. `Escape` goes straight to an empty schedule. The house in the toolbar brings the home screen back at any time, without changing what is on the screens, and *File → Open recent* has the same list.
 
 1. **Library** (bottom): choose a tab, search, and press `+` or drag an item to add it to the schedule.
-2. **Schedule** (left): select an item to show it. Drag to reorder, and press the pencil to edit. This edits the copy in the schedule, not the song in the library.
+2. **Schedule** (left): select an item to show it. Drag to reorder: a line shows where the item will land. Press the pencil to edit. This edits the copy in the schedule, not the song in the library.
 3. **Live** (top): the slides of the item on the screens. Click any slide to jump to it.
 4. **Output** turns the screens on. Choose what each screen shows, and its shape, brightness and theme, in the **Screens** tab.
 
@@ -99,7 +99,7 @@ A saved schedule is one `.openshow` file with everything in it: the songs and sl
 
 ### Themes and backgrounds
 
-Click a theme in the **Themes** tab to use it for the selected item and for whatever you add next. Beside the list you change its font, size and colours, which reaches every item that uses it. In Live mode the screens follow at once, in Studio mode only the preview does. Words given a font of their own in the editor keep it.
+Click a theme in the **Themes** tab to use it for the selected item and for whatever you add next. When you select an item, its theme is marked here. Beside the list you change its font, size and colours, which reaches every item that uses it. In Live mode the screens follow at once, in Studio mode only the preview does. Words given a font of their own in the editor keep it.
 
 - *Text border* draws a line around the letters, which keeps them readable on any background. *Slide border* draws one along the edge of the slide. Until you choose a colour for them, they take one that suits the text.
 - *Use for all items* gives the whole schedule the current theme. Pictures, videos and imported slides stay as they are.
@@ -112,7 +112,7 @@ The font list shows the fonts of the computer. The list beside it has the weight
 
 *New from picture or video* in the **Themes** tab makes a theme from each file you choose. OpenShow picks dark or light text and dims the picture just enough to keep the words readable. You can change both, and *Automatic* brings its choice back.
 
-Four moving backgrounds are included: doves in blue and gold, and Bethlehem under the star at dusk and by night. Three more, *Drift*, *Embers* and *Waves*, are drawn in the colours of the theme.
+Eleven moving backgrounds are included: a flying eagle, sea waves, clouds at sunset, a starry sky, a waterfall, a field in the wind, falling snow, doves in blue and gold, and Bethlehem under the star at dusk and by night. Three more, *Drift*, *Embers* and *Waves*, are drawn in the colours of the theme.
 
 ### Adjust pictures and videos
 
@@ -129,7 +129,9 @@ Click a text to edit it, or anything else to move it. Drag the handles to resize
 
 Zoom from 25% to 400% with `Ctrl` + scroll, the slider, or the keys below. Drag with the middle mouse button to move around, or hold `Space` and drag. While you are writing, press `Esc` first, because `Space` types a space.
 
-Words, shapes and outlines have twelve colours to choose from. The pipette beside them opens all others. *Theme* gives the selected words the colour of the theme again, and *Use the theme's colours* does so for all words on all slides.
+*Theme* in the bar at the top gives all slides of the item another theme. You see it at once, and it stays when you press *Save and close*. Songs in the library have no theme of their own, so the button is not there for them.
+
+Words, shapes and outlines have twelve colours to choose from. *More colours* opens all others. *Theme* gives the selected words the colour of the theme again, and *Use the theme's colours* does so for all words on all slides.
 
 The ruler above the slide sets the selected paragraph's left and right indent, first line and tab stops. Click `cm` to switch to inches.
 
@@ -182,6 +184,7 @@ You can give a key to every other command too, such as Studio mode, song credits
 - **PowerPoint:** *Import PowerPoint* in the Presentations tab reads PPTX, PPT, ODP and PDF.
 - **Bibles:** *Import Bible* in the Scriptures tab reads whole translations, one or several files at a time. See the formats below. You can also download the Indonesian AYT and TSI there after accepting their licences.
 - **Verses:** type a reference (`john 3:16`, `yoh 3:16-17`) or a few words of the verse. Choose a second translation to show both.
+- **Several verses in one item:** put `;` between passages and `,` between verses, as in `john 3:16,18; 1 cor 13:4-7; psalm 23:1`. Or pick them in the list: `Ctrl` + click adds a verse, `Shift` + click adds all up to it. Every slide keeps its own reference.
 - **CCLI reports:** *Usage report* saves the songs you have shown to a CSV file, with CCLI numbers and dates. A song counts after 10 seconds on the screens.
 
 ### Bible formats
@@ -227,6 +230,13 @@ Themes, fonts, Bibles, and schedule items other than songs and media are not imp
 | Doves | Adapted from a [clip by Nesnad](https://commons.wikimedia.org/wiki/File:Flying-pigeons-tokyo-japan-slowmotion-2021-5-28.webm), Wikimedia Commons | CC BY-SA 4.0 |
 | Bethlehem at dusk | Sky adapted from [ESO/ P. Horálek](https://www.eso.org/public/videos/la_silla_horalek_1/) | CC BY 4.0 |
 | Bethlehem by night | Sky adapted from [ESO/B.Tafreshi](https://www.eso.org/public/videos/uhd_bt_paranal_03/) | CC BY 4.0 |
+| Starry sky | Adapted from [ESO/B. Tafreshi (twanight.org)](https://www.eso.org/public/videos/bt_lasilla_crux/) | CC BY 4.0 |
+| Flying eagle | Adapted from [Bald Eagles](https://www.flickr.com/photos/usfwsmidwest/18731656064) by the U.S. Fish and Wildlife Service, Midwest Region | Public domain |
+| Sea waves | Adapted from [One Minute of Zen](https://www.nps.gov/media/video/view.htm?id=460A9902-74E1-4406-84AB-2F9A6E8EBD9D) by the National Park Service | Public domain |
+| Clouds at sunset | Adapted from [Clouds Over Mountain Peaks at Sunset](https://www.nps.gov/media/video/view.htm?id=4C25871C-EAC7-4E76-84BE-0F77DAC5384F) by the National Park Service | Public domain |
+| Waterfall | Adapted from [Lower Falls](https://www.nps.gov/media/video/view.htm?id=DA88A39A-11E3-439B-9CFD-E56913A4BBDD) by the National Park Service | Public domain |
+| Field in the wind | Adapted from [Valle San Luis](https://www.nps.gov/media/video/view.htm?id=22359BF2-2D09-4B78-8E40-25DE0EF25A7B) by the National Park Service | Public domain |
+| Falling snow | Adapted from [Snow Falling](https://www.nps.gov/media/video/view.htm?id=150603C1-5BF3-4960-8F08-C3AD47F64AA9) by the National Park Service | Public domain |
 | Selawik font | [Microsoft](https://github.com/microsoft/Selawik) | SIL OFL 1.1 |
 | Liberation Sans font | [Liberation Fonts](https://github.com/liberationfonts/liberation-fonts) 2.1.5 | SIL OFL 1.1 |
 | Inter font | [The Inter Project Authors](https://github.com/rsms/inter) 4.1, unchanged | SIL OFL 1.1 |
@@ -262,5 +272,5 @@ cargo run --release --bin seed -- eng-kjv2006_usfx.xml abc-folder/ assets/preset
 GitHub Actions tests every push to `main` and builds it for Linux and Windows. To release, raise `version` in `Cargo.toml` and push a tag with the same number:
 
 ```sh
-git tag v0.5.1 && git push origin v0.5.1
+git tag v0.5.2 && git push origin v0.5.2
 ```

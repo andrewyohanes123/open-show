@@ -51,18 +51,25 @@ pub fn more_colors(
     id: impl Into<ElementId>,
     tip: &'static str,
     state: &Entity<ColorPickerState>,
+    cx: &App,
 ) -> Stateful<Div> {
-    let glyph = Icon::empty().path("icons/pipette.svg").small();
+    let glyph = Icon::empty().path("icons/palette.svg").small();
     div()
         .id(id)
+        .flex()
         .flex_none()
-        .px_1p5()
-        .py_1()
+        .items_center()
+        .h_7()
+        .px_2()
         .rounded(CORNER)
+        .border_1()
+        .border_color(rgb(palette().line))
+        .text_xs()
         .cursor_pointer()
         .hover(|style| style.bg(rgb(palette().raised)))
-        .tooltip(tip_of(tip))
-        .child(color_picker(state).icon(glyph))
+        // It would cover the colours.
+        .when(!state.read(cx).is_open(), |this| this.tooltip(tip_of(tip)))
+        .child(color_picker(state).icon(glyph).label("More colours"))
 }
 
 #[cfg(test)]

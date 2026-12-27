@@ -22,8 +22,8 @@ impl Default for Look {
     }
 }
 
-const LIGHT: u32 = 0xffffff;
-const DARK: u32 = 0x1a1c22;
+pub const LIGHT: u32 = 0xffffff;
+pub const DARK: u32 = 0x1a1c22;
 
 /// The greys with a contrast of 4.5 to 1 against those two, from the formula
 /// of the Web Content Accessibility Guidelines.

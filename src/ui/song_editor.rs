@@ -51,7 +51,7 @@ pub enum Target {
 
 pub enum SongEditorEvent {
     /// The song with its parts, or the slides of a presentation of that name.
-    Save(Box<Song>, Vec<Slide>, Target),
+    Save { song: Box<Song>, slides: Vec<Slide>, theme: Box<Theme>, target: Target },
     Cancel,
     CloseWindow,
 }
@@ -59,10 +59,20 @@ pub enum SongEditorEvent {
 /// A state undo can return to.
 struct Snapshot {
     slides: Vec<Slide>,
+    theme: Theme,
     current: usize,
     selected: Option<Element>,
     editing: bool,
     caret: Caret,
+}
+
+/// How the slides look, and how they could.
+pub struct Looks {
+    pub theme: Theme,
+    /// Those to choose from, if there is a choice.
+    pub themes: Vec<Theme>,
+    /// The proportions that new slides are made for.
+    pub screen: Ratio,
 }
 
 pub struct SongEditor {
@@ -74,6 +84,8 @@ pub struct SongEditor {
     /// Edits free slides rather than the parts of a song.
     deck: bool,
     theme: Theme,
+    /// See [`Looks`].
+    themes: Vec<Theme>,
     /// That of the screens. Slides of a presentation have their own.
     screen: Ratio,
     current: usize,
@@ -133,12 +145,11 @@ const UNDO_LIMIT: usize = 200;
 
 impl SongEditor {
     /// Edits `slides` of a presentation or, without them, the parts of a song.
-    /// `screen` is what new slides are made for.
     pub fn new(
         song: Song,
         slides: Option<Vec<Slide>>,
         target: Target,
-        (theme, screen): (Theme, Ratio),
+        Looks { theme, themes, screen }: Looks,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -230,6 +241,7 @@ impl SongEditor {
             target,
             deck,
             theme,
+            themes,
             screen,
             current: 0,
             selected: None,
@@ -301,6 +313,31 @@ impl SongEditor {
         }
         self.view.fit_page();
         self.zoomed(window, cx);
+    }
+
+    /// Shows the slides in another theme.
+    fn choose_theme(&mut self, theme: Theme, window: &mut Window, cx: &mut Context<Self>) {
+        if theme == self.theme {
+            return;
+        }
+        self.remember(cx);
+        if theme.family != self.theme.family {
+            self.slides.iter_mut().for_each(|slide| slide.forget_font(&self.theme.family));
+        }
+        let caret = self.editor.read(cx).caret();
+        self.wear(theme, cx);
+        self.select(self.selected, self.editing, window, cx);
+        self.editor.update(cx, |editor, cx| editor.set_caret(caret, cx));
+    }
+
+    /// Lets the text editor show words the way this theme does.
+    fn wear(&mut self, theme: Theme, cx: &mut Context<Self>) {
+        self.editor.update(cx, |editor, cx| {
+            editor.defaults = theme.text();
+            (editor.shadow, editor.outline) = (theme.shadow, theme.letters());
+            cx.notify();
+        });
+        self.theme = theme;
     }
 
     fn slide_mut(&mut self) -> &mut Slide {
@@ -437,8 +474,9 @@ impl SongEditor {
     }
 
     fn snapshot(&self, caret: Caret) -> Snapshot {
-        let (slides, current) = (self.slides.clone(), self.current);
-        Snapshot { slides, current, selected: self.selected, editing: self.editing, caret }
+        let (slides, theme) = (self.slides.clone(), self.theme.clone());
+        let (current, selected, editing) = (self.current, self.selected, self.editing);
+        Snapshot { slides, theme, current, selected, editing, caret }
     }
 
     fn remember_at(&mut self, caret: Caret) {
@@ -463,13 +501,14 @@ impl SongEditor {
         // A press that changed nothing is no step.
         let goal = loop {
             match from.pop() {
-                Some(state) if state.slides == now.slides => {}
+                Some(state) if (&state.slides, &state.theme) == (&now.slides, &now.theme) => {}
                 Some(state) => break state,
                 None => return,
             }
         };
         to.push(now);
         self.slides = goal.slides;
+        self.wear(goal.theme, cx);
         self.current = goal.current;
         self.selected = goal.selected;
         let label = self.slide().label.clone();
@@ -850,7 +889,8 @@ impl SongEditor {
         }
         // The window shows this editor once more before it closes.
         self.slides = slides.clone();
-        cx.emit(SongEditorEvent::Save(Box::new(self.song.clone()), slides, self.target));
+        let (song, theme) = (Box::new(self.song.clone()), Box::new(self.theme.clone()));
+        cx.emit(SongEditorEvent::Save { song, slides, theme, target: self.target });
     }
 
     fn run(&mut self, command: Command, window: &mut Window, cx: &mut Context<Self>) {

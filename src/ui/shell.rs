@@ -15,14 +15,14 @@ use super::{
     palette::{self, Appearance, palette},
     scale,
     shortcuts::{ShortcutsDialog, ShortcutsEvent},
-    song_editor::{SongEditor, SongEditorEvent, Target},
-    theme_editor::{AdjustPicture, ThemeChanged, ThemeEditor},
+    song_editor::{Looks, SongEditor, SongEditorEvent, Target},
+    theme_editor::{AdjustPicture, ThemeChanged, ThemeEditor, theme_tile},
     widgets::*,
 };
 use crate::{
     app::{AppState, Cue, Item, Kind, Role, Screen, ScreenSetup, SlideView},
     db::{
-        bibles::{Bible, Verse, book_name, parse_reference},
+        bibles::{Bible, Reference, Verse, book_name, parse_passages, passages_of},
         media::MediaEntry,
         songs::{Song, SongSummary},
         data_dir,
@@ -50,11 +50,10 @@ use gpui_kit::{
     *,
 };
 use alerts::AlertTarget;
-use bibles::BibleForm;
+use bibles::{BibleForm, Picked};
 use chrome::Jump;
 use home::{Home, OpenRecent};
 use schedule_file::{Next, Saving};
-use themes::theme_tile;
 use std::{ops::Range, path::PathBuf};
 
 const SEARCH_LIMIT: u32 = 200;
@@ -171,6 +170,7 @@ pub struct Shell {
     /// Chosen translations in display order; at most two.
     versions: Vec<i64>,
     verses: Vec<Verse>,
+    picked: Picked,
     /// Bible whose licence is being shown before it is added.
     offer: Option<usize>,
     media: Vec<MediaEntry>,
@@ -182,9 +182,11 @@ pub struct Shell {
     /// What the wheel turned with Ctrl, until it is enough for another size.
     wheel: f32,
     schedule_scroll: (ScrollHandle, Option<usize>),
+    /// The entry before which something dragged over the schedule would land.
+    landing: Option<usize>,
     song_scroll: UniformListScrollHandle,
     verse_scroll: UniformListScrollHandle,
-    theme_scroll: ScrollHandle,
+    theme_scroll: (ScrollHandle, Option<usize>),
     alert: Entity<InputState>,
     alert_target: AlertTarget,
     menu_bar: Entity<AppMenuBar>,
@@ -220,7 +222,7 @@ impl Shell {
             cx.new(|cx| InputState::new(window, cx).placeholder(placeholder))
         };
         let song_search = input("Search title, number or words");
-        let verse_search = input("John 3:16, yoh 3:16-18 or a word");
+        let verse_search = input("John 3:16; mzm 23:1-3 or a word");
         let alert = input("Type the message, then press Enter");
         let trim = [input("Start (s)"), input("End (s)")];
         let (countdown, page) = (input("5:00"), input("Web address"));
@@ -234,8 +236,9 @@ impl Shell {
             cx.subscribe_in(&theme_editor, window, |this, _, asked: &AdjustPicture, window, cx| {
                 this.adjust(&asked.0, Adjusted::Theme, window, cx);
             }),
-            cx.observe(&state, |this, _, cx| {
+            cx.observe_in(&state, window, |this, _, window, cx| {
                 this.follow_slides(cx);
+                this.follow_theme(window, cx);
                 cx.notify();
             }),
             cx.subscribe(&song_search, |this, _, event: &InputEvent, cx| {
@@ -245,7 +248,9 @@ impl Shell {
             }),
             cx.subscribe(&verse_search, |this, _, event: &InputEvent, cx| match event {
                 InputEvent::Change => this.find_verses(cx),
-                InputEvent::PressEnter { .. } => this.preview_reference(cx),
+                InputEvent::PressEnter { .. } => {
+                    this.preview_reference(cx);
+                }
                 _ => {}
             }),
             cx.subscribe_in(&alert, window, |this, _, event: &InputEvent, window, cx| {
@@ -349,15 +354,17 @@ impl Shell {
             bibles: Vec::new(),
             versions: Vec::new(),
             verses: Vec::new(),
+            picked: Picked::default(),
             offer: None,
             media: Vec::new(),
             media_selected: None,
             trim,
             presentations: Vec::new(),
-            theme_scroll: ScrollHandle::new(),
+            theme_scroll: Default::default(),
             strips: Default::default(),
             wheel: 0.0,
             schedule_scroll: Default::default(),
+            landing: None,
             song_scroll: UniformListScrollHandle::new(),
             verse_scroll: UniformListScrollHandle::new(),
             alert,
@@ -585,41 +592,59 @@ impl Shell {
         let query = self.verse_search.read(cx).value();
         let Some(&bible) = self.versions.first() else { return };
         let db = &self.state.read(cx).db;
-        let found = match parse_reference(&query) {
-            Some(reference) => db.passage(bible, reference),
-            None => db.search_verses(bible, &query, SEARCH_LIMIT),
+        let typed = parse_passages(&query).known;
+        let found = if typed.is_empty() {
+            db.search_verses(bible, &query, SEARCH_LIMIT)
+        } else {
+            let passages = typed.iter().map(|reference| db.passage(bible, *reference));
+            passages.collect::<anyhow::Result<Vec<_>>>().map(|passages| passages.concat())
         };
         if let Some(verses) = self.report(found, cx) {
             self.verses = verses;
+            self.picked = Picked::default();
         }
     }
 
-    fn preview_reference(&mut self, cx: &mut Context<Self>) {
-        let query = self.verse_search.read(cx).value();
-        if let Some(reference) = parse_reference(&query) {
-            self.preview_scripture(reference, cx);
+    /// Prepares the passages that are typed. Returns `false`, and says why, if
+    /// one of them does not exist.
+    fn preview_reference(&mut self, cx: &mut Context<Self>) -> bool {
+        let typed = parse_passages(&self.verse_search.read(cx).value());
+        self.picked = Picked::default();
+        match (typed.known.as_slice(), typed.unknown) {
+            // Those are words to search for.
+            ([], _) => true,
+            (_, Some(unknown)) => {
+                self.status = Some(format!("“{unknown}” is not a passage").into());
+                cx.notify();
+                false
+            }
+            (known, None) => self.preview_scripture(known, cx),
         }
     }
 
-    fn preview_scripture(
-        &mut self,
-        reference: crate::db::bibles::Reference,
-        cx: &mut Context<Self>,
-    ) {
+    /// Prepares these passages as one item, if the translation has them all.
+    fn preview_scripture(&mut self, references: &[Reference], cx: &mut Context<Self>) -> bool {
         let chosen: Vec<Bible> = self
             .versions
             .iter()
             .filter_map(|id| self.bibles.iter().find(|bible| bible.id == *id).cloned())
             .collect();
-        let item = self.state.read(cx).scripture_item(reference, &chosen);
-        match self.report(item, cx) {
-            Some(Some(item)) => self.state.update(cx, |state, cx| {
-                state.show(item);
-                cx.notify();
-            }),
-            Some(None) => self.status = Some("That passage is not in this translation".into()),
-            None => {}
-        }
+        let item = self.state.read(cx).scripture_item(references, &chosen);
+        let Some(item) = self.report(item, cx) else { return false };
+        let Some(item) = item else {
+            let missing = match references.len() {
+                1 => "That passage is not in this translation",
+                _ => "One of these passages is not in this translation",
+            };
+            self.status = Some(missing.into());
+            cx.notify();
+            return false;
+        };
+        self.state.update(cx, |state, cx| {
+            state.show(item);
+            cx.notify();
+        });
+        true
     }
 
     fn preview_song(&mut self, id: i64, cx: &mut Context<Self>) {
@@ -634,12 +659,30 @@ impl Shell {
     }
 
     fn add_to_schedule(&mut self, item: Item, cx: &mut Context<Self>) {
+        self.insert_in_schedule(self.state.read(cx).schedule.len(), item, cx);
+    }
+
+    fn insert_in_schedule(&mut self, index: usize, item: Item, cx: &mut Context<Self>) {
         self.state.update(cx, |state, cx| {
-            state.add(item);
+            state.insert(index, item);
             // It may be far below what is live.
-            self.schedule_scroll.0.scroll_to_item(state.schedule.len() - 1);
+            self.schedule_scroll.0.scroll_to_item(index);
             cx.notify();
         });
+    }
+
+    /// Shows the current theme in its editor and among the others, whenever it
+    /// is another one than before.
+    fn follow_theme(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let state = self.state.read(cx);
+        let (handle, shown) = &mut self.theme_scroll;
+        if *shown == Some(state.theme) {
+            return;
+        }
+        *shown = Some(state.theme);
+        handle.scroll_to_item(state.theme);
+        let theme = state.current_theme().clone();
+        self.theme_editor.update(cx, |editor, cx| editor.set_theme(theme, window, cx));
     }
 
     /// Scrolls each strip to its current slide, but only when that changed, so
@@ -734,7 +777,6 @@ impl Shell {
             let theme = state.current_theme().behind(media, look);
             state.add_theme(Theme { name: title.to_owned(), ..theme });
         });
-        self.theme_scroll.scroll_to_item(self.state.read(cx).theme);
         self.show_tab(Tab::Themes, cx);
     }
 
@@ -908,13 +950,16 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let look = (theme, self.state.read(cx).ratio);
-        let editor = cx.new(|cx| SongEditor::new(song, slides, target, look, window, cx));
+        let state = self.state.read(cx);
+        // A song in the library has no theme of its own.
+        let themes = if target == Target::Library { Vec::new() } else { state.themes.clone() };
+        let looks = Looks { theme, themes, screen: state.ratio };
+        let editor = cx.new(|cx| SongEditor::new(song, slides, target, looks, window, cx));
         let subscription =
             cx.subscribe_in(&editor, window, |this, _, event: &SongEditorEvent, window, cx| {
                 match event {
-                    SongEditorEvent::Save(song, slides, target) => {
-                        this.store(song, slides, *target, cx)
+                    SongEditorEvent::Save { song, slides, theme, target } => {
+                        this.store(song, slides, theme, *target, cx)
                     }
                     SongEditorEvent::Cancel => {}
                     SongEditorEvent::CloseWindow => return this.close(window, cx),
@@ -927,7 +972,14 @@ impl Shell {
         cx.notify();
     }
 
-    fn store(&mut self, song: &Song, slides: &[Slide], target: Target, cx: &mut Context<Self>) {
+    fn store(
+        &mut self,
+        song: &Song,
+        slides: &[Slide],
+        theme: &Theme,
+        target: Target,
+        cx: &mut Context<Self>,
+    ) {
         match target {
             Target::Library => {
                 let saved = self.state.update(cx, |state, _| state.db.save_song(song));
@@ -938,19 +990,18 @@ impl Shell {
             }
             Target::Schedule(index) => self.change(cx, |state| {
                 if let Some(entry) = state.schedule.get_mut(index) {
-                    *entry = entry.edited(song, slides);
+                    *entry = entry.edited(song, slides, theme);
                     // Live mode shows it only when it is selected again.
                     if state.prefs.studio {
                         state.select(index);
+                    } else {
+                        state.follow_theme();
                     }
                 }
             }),
             Target::Presentation(id) => {
-                let old = self.presentations.iter().find(|(old, _)| Some(*old) == id);
-                let state = self.state.read(cx);
-                let theme = old.map_or(state.current_theme(), |(_, item)| &item.theme);
                 let item = Item::from_deck(&song.title, slides.to_vec(), theme);
-                let saved = state.db.save_presentation(id, &item);
+                let saved = self.state.read(cx).db.save_presentation(id, &item);
                 if self.report(saved, cx).is_some() {
                     self.load_media(cx);
                     self.change(cx, |state| state.show(item));
@@ -1166,8 +1217,22 @@ impl Shell {
         }
     }
 
-    fn schedule(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    /// The entry before which something let go now would land: the first one
+    /// with its middle below the pointer.
+    fn landing_at(&self, window: &Window, cx: &App) -> usize {
+        let (handle, _) = &self.schedule_scroll;
+        let y = window.mouse_position().y - handle.offset().y;
+        let count = self.state.read(cx).schedule.len();
+        let entries = (0..count).map_while(|index| handle.bounds_for_item(index));
+        entries.take_while(|entry| entry.center().y < y).count()
+    }
+
+    fn schedule(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let state = self.state.read(cx);
+        let count = state.schedule.len();
+        // Counted again, as the list may have scrolled below the pointer.
+        let landing = self.landing.filter(|_| cx.has_active_drag());
+        let landing = landing.map(|_| self.landing_at(window, cx));
         let (selected, live) = (state.selected(), state.live_entry());
         let studio = state.prefs.studio;
         let rows = state.schedule.iter().enumerate().map(|(index, item)| {
@@ -1212,12 +1277,11 @@ impl Shell {
                     }
                 }))
                 .on_drag(Dragged::Entry(index, title), |dragged, _, _, cx| ghost(dragged, cx))
-                .on_drop(cx.listener(move |this, dragged: &Dragged, _, cx| {
-                    cx.stop_propagation();
-                    this.drop_on_schedule(dragged, index, cx)
-                }))
+                .when(landing == Some(index), |this| this.child(landing_mark().top(px(-1.5))))
+                .when(landing == Some(count) && index + 1 == count, |this| {
+                    this.child(landing_mark().bottom(px(-1.5)))
+                })
         });
-        let count = state.schedule.len();
         div()
             .size_full()
             .flex()
@@ -1230,8 +1294,17 @@ impl Shell {
                     .min_h_0()
                     .p_2()
                     .drag_over::<Dragged>(|style, _, _, _| style.bg(rgb(palette().raised)))
-                    .on_drop(cx.listener(move |this, dragged: &Dragged, _, cx| {
-                        this.drop_on_schedule(dragged, count.saturating_sub(1), cx)
+                    .on_drag_move(cx.listener(|this, event: &DragMoveEvent<Dragged>, window, cx| {
+                        let over = event.bounds.contains(&event.event.position);
+                        let landing = over.then(|| this.landing_at(window, cx));
+                        if this.landing != landing {
+                            this.landing = landing;
+                            cx.notify();
+                        }
+                    }))
+                    .on_drop(cx.listener(|this, dragged: &Dragged, window, cx| {
+                        this.landing = None;
+                        this.drop_on_schedule(dragged, this.landing_at(window, cx), cx)
                     }))
                     .children(rows)
                     .when(count == 0, |this| {
@@ -1242,13 +1315,18 @@ impl Shell {
             )
     }
 
-    fn drop_on_schedule(&mut self, dragged: &Dragged, to: usize, cx: &mut Context<Self>) {
+    /// Puts something before entry `index`, or at the end.
+    fn drop_on_schedule(&mut self, dragged: &Dragged, index: usize, cx: &mut Context<Self>) {
         match dragged {
-            Dragged::Entry(from, _) => self.change(cx, |state| state.reorder(*from, to)),
+            Dragged::Entry(from, _) => {
+                // Those after its old place have moved up by one.
+                let to = if index > *from { index - 1 } else { index };
+                self.change(cx, |state| state.reorder(*from, to))
+            }
             Dragged::Song(id, _) => {
                 let item = self.state.read(cx).song_item(*id);
                 if let Some(item) = self.report(item, cx) {
-                    self.add_to_schedule(item, cx);
+                    self.insert_in_schedule(index, item, cx);
                 }
             }
         }
@@ -1623,7 +1701,8 @@ impl Shell {
         let state = self.state.read(cx);
         let several = state.themes.len() > 1;
         let tiles = state.themes.iter().enumerate().map(|(index, theme)| {
-            theme_tile(("theme", index), theme.clone(), state.ratio, state.theme == index)
+            let on = state.theme == index;
+            theme_tile(("theme", index), theme.clone(), (state.ratio, TILE), on)
                 .on_click(cx.listener(move |this, _, window, cx| {
                     window.focus(&this.focus, cx);
                     this.configure(window, cx, |state| state.choose_theme(index))
@@ -1660,8 +1739,7 @@ impl Shell {
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.configure(window, cx, |state| {
                                         state.add_theme(state.current_theme().clone())
-                                    });
-                                    this.theme_scroll.scroll_to_item(this.state.read(cx).theme)
+                                    })
                                 })))
                             .when(several, |this| {
                                 this.child(button("delete-theme", Some("trash"), "Delete", false)
@@ -1672,7 +1750,7 @@ impl Shell {
                                     })))
                             }),
                     )
-                    .child(grid("theme-grid").children(tiles).scrolls_down().follow(&self.theme_scroll)),
+                    .child(grid("theme-grid").children(tiles).scrolls_down().follow(&self.theme_scroll.0)),
             )
             .child(self.theme_editor.clone())
     }
@@ -1935,6 +2013,11 @@ fn row(id: impl Into<ElementId>, selected: bool) -> Stateful<Div> {
         .hover(|style| style.bg(rgb(palette().raised)))
 }
 
+/// The line where something dragged would land.
+fn landing_mark() -> Div {
+    div().absolute().left_1().right_1().h(px(3.0)).rounded_full().bg(rgb(palette().accent))
+}
+
 fn ghost(dragged: &Dragged, cx: &mut App) -> Entity<Ghost> {
     let (Dragged::Song(_, title) | Dragged::Entry(_, title)) = dragged;
     let title = title.clone();
@@ -1977,7 +2060,7 @@ impl Render for Shell {
                                 resizable_panel()
                                     .size(px(schedule))
                                     .fixed()
-                                    .child(card(self.schedule(cx))),
+                                    .child(card(self.schedule(window, cx))),
                             )
                             .child(
                                 resizable_panel().child(

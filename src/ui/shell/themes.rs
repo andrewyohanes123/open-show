@@ -3,32 +3,6 @@
 
 use super::*;
 
-/// A theme as it looks on a slide, with its name below.
-pub(super) fn theme_tile(
-    id: impl Into<ElementId>,
-    theme: Theme,
-    ratio: Ratio,
-    on: bool,
-) -> Stateful<Div> {
-    let slide = Slide {
-        document: crate::text::model::Document::from_plain("Sample text"),
-        ..Slide::default()
-    };
-    let name = theme.name.clone();
-    div()
-        .id(id)
-        .w(sized(ratio.width_at(TILE)))
-        .cursor_pointer()
-        .child(
-            div()
-                .h(sized(TILE))
-                .border_2()
-                .border_color(rgb(if on { palette().accent } else { palette().line }))
-                .child(slide_view(Some(slide), theme, ratio)),
-        )
-        .child(div().pt_1().text_sm().truncate().child(name))
-}
-
 /// "1 item", "2 items".
 fn count(number: usize, one: &str) -> String {
     format!("{number} {one}{}", if number == 1 { "" } else { "s" })
@@ -78,7 +52,7 @@ impl Shell {
             let (own, on) = (&state.themes[index], chosen.contains(&index));
             // Those that are chosen already show what they will look like.
             let theme = if on { own.styled_like(from, colors) } else { own.clone() };
-            theme_tile(("style-to", index), theme, state.ratio, on).on_click(cx.listener(
+            theme_tile(("style-to", index), theme, (state.ratio, TILE), on).on_click(cx.listener(
                 move |this, _, _, cx| {
                     if let Some(Overlay::CopyStyle { chosen, .. }) = &mut this.overlay {
                         match chosen.iter().position(|other| *other == index) {

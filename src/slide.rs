@@ -300,6 +300,18 @@ impl Slide {
         }
     }
 
+    /// Lets words set in the font of the theme until now follow the next one.
+    /// Any other font was chosen for them on purpose.
+    pub fn forget_font(&mut self, family: &str) {
+        for document in self.documents_mut() {
+            document.restyle(|style| {
+                if style.family.as_deref() == Some(family) {
+                    style.family = None;
+                }
+            });
+        }
+    }
+
     /// Everything on the slide, from back to front.
     pub fn elements(&self) -> impl DoubleEndedIterator<Item = Element> + use<> {
         let (behind, count) = (self.behind.min(self.objects.len()), self.objects.len());

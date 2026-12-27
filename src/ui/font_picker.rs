@@ -4,7 +4,7 @@ use super::widgets::*;
 use crate::fonts::{nearest, weight_name, weights_of};
 use gpui_kit::{
     component::{
-        Side, Sizable,
+        Side,
         button::Button,
         menu::{DropdownMenu, PopupMenuItem},
         select::{SearchableVec, Select, SelectEvent, SelectState},
@@ -33,7 +33,8 @@ pub fn fonts<T: 'static>(
 }
 
 pub fn font_picker(state: &Entity<Fonts>) -> impl IntoElement {
-    div().w(sized(180.0)).flex_none().child(Select::new(state).placeholder("Font"))
+    // It gives way where there is little room, as in the theme editor.
+    div().w(sized(180.0)).min_w(sized(90.0)).child(Select::new(state).placeholder("Font"))
 }
 
 /// The weights of a font, from thin to black. A font without the current one
@@ -52,7 +53,7 @@ where
     let current = nearest(&weights, current);
     Button::new("weight")
         .outline()
-        .small()
+        .flex_none()
         .label(weight_name(current))
         .dropdown_caret(true)
         .tooltip("Weight of the letters")

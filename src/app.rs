@@ -11,7 +11,7 @@ use crate::{
     backgrounds::CLIPS,
     db::{
         Database,
-        bibles::{Bible, Reference, Verse, book_name},
+        bibles::{Bible, Reference, Verse, book_name, title_of},
         songs::{Section, Song},
     },
     media::{
@@ -110,39 +110,51 @@ impl Item {
     }
 
     /// One slide per verse, with each translation under the previous one.
-    pub fn from_scripture(
-        reference: Reference,
-        passages: &[(Bible, Vec<Verse>)],
-        theme: &Theme,
-    ) -> Option<Self> {
-        let (primary, verses) = passages.first()?;
-        let book = book_name(reference.book, &primary.language);
+    /// One slide for each verse. Every translation has the same passages, which
+    /// need not follow each other; the first translation has to know them all.
+    pub fn from_scripture(texts: &[(Bible, Vec<Vec<Verse>>)], theme: &Theme) -> Option<Self> {
+        let (primary, passages) = texts.first()?;
         let versions: Vec<&str> =
-            passages.iter().map(|(bible, _)| bible.abbreviation.as_str()).collect();
+            texts.iter().map(|(bible, _)| bible.abbreviation.as_str()).collect();
         let versions = versions.join(" / ");
-        let slides: Vec<Slide> = verses
+        let span = |verses: &Vec<Verse>| {
+            let (first, last) = (verses.first()?, verses.last()?);
+            let verses = Some((first.verse, last.verse));
+            Some(Reference { book: first.book, chapter: first.chapter, verses })
+        };
+        let spans: Vec<Reference> = passages.iter().map(span).collect::<Option<_>>()?;
+        let one_book = spans.iter().all(|span| span.book == spans[0].book);
+        let slide = |passage: usize, verse: &Verse| {
+            let texts: Vec<&str> = texts
+                .iter()
+                .filter_map(|(_, passages)| {
+                    passages.get(passage)?.iter().find(|other| other.verse == verse.verse)
+                })
+                .map(|verse| verse.text.as_str())
+                .collect();
+            let mut document = Document::from_plain(&texts.join("\n\n"));
+            let count = document.paragraphs.len();
+            document.update_paragraphs(0..count, |style| style.align = Align::Left);
+            let number = format!("{}:{}", verse.chapter, verse.verse);
+            let place = format!("{} {number}", book_name(verse.book, &primary.language));
+            Slide {
+                caption: format!("{place}  ({versions})"),
+                label: if one_book { number } else { place },
+                document,
+                ..Slide::default()
+            }
+        };
+        let slides: Vec<Slide> = passages
             .iter()
-            .map(|verse| {
-                let texts: Vec<&str> = passages
-                    .iter()
-                    .filter_map(|(_, verses)| verses.iter().find(|v| v.verse == verse.verse))
-                    .map(|v| v.text.as_str())
-                    .collect();
-                let mut document = Document::from_plain(&texts.join("\n\n"));
-                let count = document.paragraphs.len();
-                document.update_paragraphs(0..count, |style| style.align = Align::Left);
-                Slide {
-                    label: format!("{}:{}", verse.chapter, verse.verse),
-                    document,
-                    caption: format!("{book} {}:{}  ({versions})", verse.chapter, verse.verse),
-                    ..Slide::default()
-                }
-            })
+            .enumerate()
+            .flat_map(|(passage, verses)| verses.iter().map(move |verse| (passage, verse)))
+            .map(|(passage, verse)| slide(passage, verse))
             .collect();
-        let (first, last) = (verses.first()?.verse, verses.last()?.verse);
-        let range = if first == last { first.to_string() } else { format!("{first}-{last}") };
+        if slides.is_empty() {
+            return None;
+        }
         Some(Self {
-            title: format!("{book} {}:{range} ({versions})", reference.chapter),
+            title: format!("{} ({versions})", title_of(&spans, &primary.language)),
             kind: Kind::Scripture,
             slides,
             theme: theme.clone(),
@@ -170,11 +182,11 @@ impl Item {
     }
 
     /// This entry with what comes back from the editor.
-    pub fn edited(&self, song: &Song, slides: &[Slide]) -> Self {
+    pub fn edited(&self, song: &Song, slides: &[Slide], theme: &Theme) -> Self {
         if self.kind == Kind::Presentation {
-            return Self::from_deck(&song.title, slides.to_vec(), &self.theme);
+            return Self::from_deck(&song.title, slides.to_vec(), theme);
         }
-        let mut item = Self::from_song(song, &self.theme);
+        let mut item = Self::from_song(song, theme);
         // The credits of a song that is not in the library are only here, so
         // the editor could not show them.
         if self.song.is_none()
@@ -186,19 +198,11 @@ impl Item {
         item
     }
 
-    /// Gives this another look. Words set in the font of the old theme follow
-    /// the new one; any other font was chosen for them on purpose.
+    /// Gives this another look.
     pub fn set_theme(&mut self, theme: Theme) {
-        let old = Some(std::mem::replace(&mut self.theme, theme).family);
-        if old.as_ref() == Some(&self.theme.family) {
-            return;
-        }
-        for document in self.slides.iter_mut().flat_map(Slide::documents_mut) {
-            document.restyle(|style| {
-                if style.family == old {
-                    style.family = None;
-                }
-            });
+        let old = std::mem::replace(&mut self.theme, theme).family;
+        if old != self.theme.family {
+            self.slides.iter_mut().for_each(|slide| slide.forget_font(&old));
         }
     }
 
@@ -765,6 +769,16 @@ impl AppState {
         }
     }
 
+    /// Makes the theme of the selected entry the current one, so that is the
+    /// one to edit, and new items get it too. A picture has no theme, and that
+    /// of an old schedule may be gone; then the current one stays.
+    pub fn follow_theme(&mut self) {
+        let Some(item) = self.selected().and_then(|index| self.schedule.get(index)) else { return };
+        if let Some(at) = self.themes.iter().position(|theme| theme.name == item.theme.name) {
+            self.theme = at;
+        }
+    }
+
     /// Gives every item in the schedule the current theme, except for those
     /// that bring their own look. Returns how many have it now.
     pub fn use_theme_for_all(&mut self) -> usize {
@@ -843,6 +857,7 @@ impl AppState {
                 cue.item = before;
             }
         }
+        self.follow_theme();
     }
 
     /// Gives other themes the text and borders of the current one, and with
@@ -937,19 +952,35 @@ impl AppState {
         Ok(Item::from_song(&song, self.current_theme()))
     }
 
-    pub fn scripture_item(&self, reference: Reference, bibles: &[Bible]) -> Result<Option<Item>> {
-        let mut passages = Vec::new();
+    /// One item with all of these passages, unless the first translation lacks
+    /// one of them.
+    pub fn scripture_item(
+        &self,
+        references: &[Reference],
+        bibles: &[Bible],
+    ) -> Result<Option<Item>> {
+        let mut texts = Vec::new();
         for bible in bibles {
-            passages.push((bible.clone(), self.db.passage(bible.id, reference)?));
+            let passage = |reference: &Reference| self.db.passage(bible.id, *reference);
+            let passages = references.iter().map(passage).collect::<Result<Vec<_>>>()?;
+            texts.push((bible.clone(), passages));
         }
-        Ok(Item::from_scripture(reference, &passages, self.current_theme()))
+        Ok(Item::from_scripture(&texts, self.current_theme()))
     }
 
     /// Adds an item at the end. In Live mode the screen stays as it is.
     pub fn add(&mut self, item: Item) {
-        self.schedule.push(item);
+        self.insert(self.schedule.len(), item);
+    }
+
+    /// Adds an item before entry `index`, or at the end if there is none.
+    pub fn insert(&mut self, index: usize, item: Item) {
+        let index = index.min(self.schedule.len());
+        self.schedule.insert(index, item);
+        self.selected.inserted(index);
+        self.live_at.inserted(index);
         if self.prefs.studio {
-            self.select(self.schedule.len() - 1);
+            self.select(index);
         }
     }
 
@@ -961,6 +992,7 @@ impl AppState {
     pub fn select(&mut self, index: usize) {
         let Some(item) = self.schedule.get(index).cloned() else { return };
         self.selected = Place::at(index);
+        self.follow_theme();
         if self.prefs.studio {
             self.preview = Some(Cue { item, slide: 0 });
             self.on_live = false;
@@ -1075,6 +1107,7 @@ impl AppState {
             };
             self.on_live = true;
         }
+        self.follow_theme();
         self.remember(|prefs| prefs.studio = studio)
     }
 
@@ -1161,6 +1194,7 @@ impl AppState {
 mod tests {
     use super::*;
     use crate::{
+        db::bibles::parse_passages,
         import::ImportedVerse,
         media::MediaKind,
         object::{Frame, Object},
@@ -1206,11 +1240,41 @@ mod tests {
         }
         let bibles = state.db.bibles().unwrap();
         let reference = Reference { book: 43, chapter: 3, verses: Some((16, 16)) };
-        let item = state.scripture_item(reference, &bibles).unwrap().unwrap();
+        let item = state.scripture_item(&[reference], &bibles).unwrap().unwrap();
         assert_eq!(item.title, "John 3:16 (AAA / BBB)");
         assert_eq!(item.slides[0].document.to_plain(), "first\n\nsecond");
         let missing = Reference { verses: Some((99, 99)), ..reference };
-        assert!(state.scripture_item(missing, &bibles).unwrap().is_none());
+        assert!(state.scripture_item(&[missing], &bibles).unwrap().is_none());
+        // Rather than an item that lacks one of the passages asked for.
+        assert!(state.scripture_item(&[reference, missing], &bibles).unwrap().is_none());
+        assert!(state.scripture_item(&[], &bibles).unwrap().is_none());
+    }
+
+    #[test]
+    fn passages_from_several_books_share_an_item() {
+        let mut state = state();
+        for (abbreviation, language) in [("AAA", "eng"), ("BBB", "ind")] {
+            let (abbreviation, language) = (abbreviation.to_owned(), language.to_owned());
+            let verse = |book, chapter, verse| ImportedVerse {
+                book,
+                chapter,
+                verse,
+                text: format!("{abbreviation} {book} {chapter}:{verse}"),
+            };
+            let verses = [verse(19, 23, 1), verse(43, 3, 16), verse(43, 3, 17), verse(43, 3, 18)];
+            let bible = Bible { abbreviation: abbreviation.clone(), language, ..Bible::default() };
+            state.db.save_bible(&bible, &verses).unwrap();
+        }
+        let bibles = state.db.bibles().unwrap();
+        let typed = parse_passages("yoh 3:18,16; mzm 23:1").known;
+        let item = state.scripture_item(&typed, &bibles).unwrap().unwrap();
+        assert_eq!(item.title, "John 3:18,16; Psalms 23:1 (AAA / BBB)");
+        let labels: Vec<&str> = item.slides.iter().map(|slide| slide.label.as_str()).collect();
+        assert_eq!(labels, ["John 3:18", "John 3:16", "Psalms 23:1"]);
+        assert_eq!(item.slides[2].caption, "Psalms 23:1  (AAA / BBB)");
+        assert_eq!(item.slides[2].document.to_plain(), "AAA 19 23:1\n\nBBB 19 23:1");
+        let item = state.scripture_item(&typed[..2], &bibles).unwrap().unwrap();
+        assert_eq!(item.slides[0].label, "3:18", "the book goes without saying");
     }
 
     /// Songs "1", "2" and so on, each with four slides.
@@ -1267,6 +1331,58 @@ mod tests {
         state.go_to(0);
         state.step(false);
         assert_eq!(at(&state.live), Some(("1", 0)));
+    }
+
+    #[test]
+    fn items_can_be_put_between_others() {
+        let new = || Item { title: "New".into(), ..Item::from_song(&song(), &Theme::default()) };
+        let titles = |state: &AppState| {
+            state.schedule.iter().map(|item| item.title.clone()).collect::<Vec<_>>().join(" ")
+        };
+        let mut state = service(3, false);
+        state.select(1);
+        state.insert(1, new());
+        assert_eq!(titles(&state), "1 New 2 3");
+        // What was selected and is on the screen stays, one place further on.
+        assert_eq!((state.selected(), state.live_entry()), (Some(2), Some(2)));
+        assert_eq!(at(&state.live), Some(("2", 0)));
+        state.insert(99, new());
+        assert_eq!((titles(&state).as_str(), state.selected()), ("1 New 2 3 New", Some(2)));
+        let mut state = service(3, true);
+        state.insert(0, new());
+        assert_eq!((titles(&state).as_str(), state.selected()), ("New 1 2 3", Some(0)));
+        assert_eq!(at(&state.preview), Some(("New", 0)));
+    }
+
+    #[test]
+    fn the_current_theme_is_that_of_the_selected_item() {
+        for studio in [false, true] {
+            let mut state = service(4, studio);
+            let theme = |name: &str| Theme { name: name.into(), ..Theme::default() };
+            state.themes = ["One", "Two", "Three"].map(theme).into();
+            state.schedule[0].theme = theme("Two");
+            state.schedule[1].theme = theme("Three");
+            // One that was deleted, and a picture, which never had one.
+            state.schedule[2].theme = theme("Gone");
+            state.schedule[3].theme = theme("");
+            let current = |state: &AppState| state.current_theme().name.clone();
+            state.select(0);
+            assert_eq!(current(&state), "Two");
+            state.step_item(true);
+            assert_eq!(current(&state), "Three");
+            for index in [2, 3] {
+                state.select(index);
+                assert_eq!(current(&state), "Three");
+            }
+            state.select(0);
+            state.choose_theme(0);
+            assert_eq!((state.schedule[0].theme.name.as_str(), state.theme), ("One", 0));
+            state.use_theme_for_all();
+            state.select(1);
+            assert_eq!(current(&state), "One");
+            state.undo_looks();
+            assert_eq!(current(&state), "Three");
+        }
     }
 
     #[test]
@@ -1447,9 +1563,9 @@ mod tests {
         let song = Song { author: "Someone".into(), copyright: "© 1990".into(), ..song() };
         let song = Item::from_song(&song, &Theme::default());
         let verse = Verse { book: 43, chapter: 3, verse: 16, text: "Text".into() };
-        let reference = Reference { book: 43, chapter: 3, verses: None };
-        let passage = [(Bible { abbreviation: "KJV".into(), ..Bible::default() }, vec![verse])];
-        let verse = Item::from_scripture(reference, &passage, &Theme::default()).unwrap();
+        let bible = Bible { abbreviation: "KJV".into(), ..Bible::default() };
+        let texts = [(bible, vec![vec![verse]])];
+        let verse = Item::from_scripture(&texts, &Theme::default()).unwrap();
         let caption = |state: &AppState, item: &Item| state.shown(item, &item.slides[0]).caption;
         assert_eq!(caption(&state, &song), "");
         assert_eq!(caption(&state, &verse), "John 3:16  (KJV)");
@@ -1466,11 +1582,22 @@ mod tests {
         item.slides[0].caption = "KJ 109".into();
         let sections = item.sections().unwrap();
         let edited = Song { title: "New".into(), sections, ..Song::default() };
-        let after = item.edited(&edited, &[]);
+        let after = item.edited(&edited, &[], &item.theme);
         assert_eq!((after.title.as_str(), after.slides[0].caption.as_str()), ("New", "KJ 109"));
         // Those of a library song are in the editor and may be taken away.
         item.song = Some(7);
-        assert_eq!(item.edited(&edited, &[]).slides[0].caption, "");
+        assert_eq!(item.edited(&edited, &[], &item.theme).slides[0].caption, "");
+    }
+
+    #[test]
+    fn an_item_can_get_another_theme_in_the_editor() {
+        let theme = Theme { name: "Other".into(), ..Theme::default() };
+        let item = Item::from_song(&song(), &Theme::default());
+        let words = Song { sections: item.sections().unwrap(), ..song() };
+        assert_eq!(item.edited(&words, &[], &theme).theme, theme);
+        let deck = Item::from_deck("Deck", vec![Slide::default()], &Theme::default());
+        let after = deck.edited(&Song::default(), &deck.slides, &theme);
+        assert_eq!((after.theme, after.slides), (theme, deck.slides));
     }
 
     #[test]

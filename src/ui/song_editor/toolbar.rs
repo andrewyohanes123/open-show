@@ -6,9 +6,15 @@ use crate::{
     ui::{
         colors::{COLORS, more_colors, swatch},
         font_picker::{font_picker, weight_picker},
+        theme_editor::theme_tile,
     },
 };
-use gpui_kit::component::slider::Slider;
+use gpui_kit::component::{
+    Icon,
+    button::{Button, ButtonVariants},
+    popover::Popover,
+    slider::Slider,
+};
 
 impl SongEditor {
     pub(super) fn command_bar(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -39,6 +45,9 @@ impl SongEditor {
                 button("cancel", None, "Cancel", false)
                     .on_click(cx.listener(|_, _, _, cx| cx.emit(SongEditorEvent::Cancel))),
             )
+            .when(slides && !self.themes.is_empty(), |this| {
+                this.child(divider()).child(self.theme_menu(cx))
+            })
             .when(self.deck && slides, |this| {
                 this.child(divider()).child(
                     button("add-text", Some("type"), name("Text box"), false)
@@ -81,6 +90,53 @@ impl SongEditor {
                 .child(button("words", Some("file-text"), "Words", !slides).on_click(
                     cx.listener(|this, _, window, cx| this.open_words(window, cx)),
                 ))
+            })
+    }
+
+    /// The themes as they look, to choose another for these slides.
+    fn theme_menu(&self, cx: &Context<Self>) -> impl IntoElement {
+        let (this, ratio) = (cx.entity(), self.ratio());
+        let (themes, current) = (self.themes.clone(), self.theme.name.clone());
+        let closed = cx.listener(|_, open: &bool, window, cx| {
+            // The keyboard is for the slide again, once the menu is gone.
+            if !*open {
+                cx.on_next_frame(window, |this, window, cx| this.take_focus(window, cx));
+            }
+        });
+        Popover::new("themes")
+            .trigger(
+                Button::new("theme")
+                    .ghost()
+                    .icon(Icon::empty().path("icons/palette.svg"))
+                    .label("Theme")
+                    .dropdown_caret(true)
+                    .tooltip("Choose how all of these slides look"),
+            )
+            .on_open_change(closed)
+            .content(move |_, _, cx| {
+                let menu = cx.entity();
+                let tiles = themes.iter().enumerate().map(|(index, theme)| {
+                    let (this, menu, chosen) = (this.clone(), menu.clone(), theme.clone());
+                    let on = theme.name == current;
+                    theme_tile(("choose-theme", index), theme.clone(), (ratio, 72.0), on).on_click(
+                        move |_, window, cx| {
+                            menu.update(cx, |menu, cx| menu.dismiss(window, cx));
+                            this.update(cx, |this, cx| {
+                                this.choose_theme(chosen.clone(), window, cx)
+                            });
+                        },
+                    )
+                });
+                div()
+                    .id("theme-choice")
+                    // Four beside each other, and room for the scroll bar.
+                    .w(sized(ratio.width_at(72.0) * 4.0 + 52.0))
+                    .max_h(sized(400.0))
+                    .flex()
+                    .flex_wrap()
+                    .gap_3()
+                    .children(tiles)
+                    .scrolls_down()
             })
     }
 
@@ -325,7 +381,7 @@ impl SongEditor {
         };
         let mut swatches: Vec<AnyElement> =
             none.into_iter().chain(COLORS.map(Some)).enumerate().map(choice).collect();
-        let more = more_colors((id, 98_usize), tip, &self.pickers[paint as usize]);
+        let more = more_colors((id, 98_usize), tip, &self.pickers[paint as usize], cx);
         swatches.push(more.into_any_element());
         // After the picker, which must not move while it is open.
         swatches.extend(own.map(|color| choice((99, color))));
