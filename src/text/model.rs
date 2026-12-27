@@ -35,7 +35,7 @@ pub const BOLD: u16 = 700;
 pub struct SpanStyle {
     /// `None` follows the slide theme, which may be bold itself.
     pub bold: Option<bool>,
-    /// More exact than `bold`, which versions up to 0.5 go by.
+    /// More exact than `bold`, which versions up to 0.5.0 go by.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub weight: Option<u16>,
     pub italic: bool,

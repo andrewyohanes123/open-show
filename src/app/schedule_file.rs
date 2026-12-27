@@ -29,7 +29,7 @@ struct Contents {
     items: Vec<Item>,
     #[serde(default)]
     files: Vec<Enclosed>,
-    /// Names of font files in the archive. Version 0.5 ignores them.
+    /// Names of font files in the archive. Version 0.5.0 ignores them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     fonts: Vec<String>,
 }

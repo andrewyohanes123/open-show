@@ -102,7 +102,7 @@ pub struct Theme {
     pub size: f32,
     pub color: u32,
     pub bold: bool,
-    /// More exact than `bold`, which versions up to 0.5 go by.
+    /// More exact than `bold`, which versions up to 0.5.0 go by.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub weight: Option<u16>,
     pub shadow: bool,
