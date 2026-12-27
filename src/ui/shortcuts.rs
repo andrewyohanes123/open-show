@@ -251,11 +251,12 @@ impl Render for ShortcutsDialog {
                     .h(sized(460.0))
                     .min_h_0()
                     .flex_shrink_1()
-                    .px_2()
+                    .pl_2()
+                    .pr_4()
                     .pb_3()
-                    .overflow_y_scroll()
                     .children(rows)
-                    .when(nothing, |this| this.child(hint("No action or key matches"))),
+                    .when(nothing, |this| this.child(hint("No action or key matches")))
+                    .scrolls_down(),
             )
             .child(
                 dialog_buttons()

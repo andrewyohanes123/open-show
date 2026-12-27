@@ -142,6 +142,11 @@ impl Database {
                 "database version {other} is newer than this build supports ({SCHEMA_VERSION})"
             ),
         }
+        // Older versions neither need it nor mind it.
+        let adjusted = conn.column_exists(None, "media", "adjust")?;
+        if !adjusted {
+            conn.execute_batch("ALTER TABLE media ADD COLUMN adjust TEXT;")?;
+        }
         Ok(Self { conn })
     }
 

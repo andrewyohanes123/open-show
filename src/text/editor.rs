@@ -2,7 +2,9 @@
 
 use super::{
     layout::Layout,
-    model::{Align, Document, Paragraph, ParagraphStyle, Position, SpanStyle, Vertical},
+    model::{
+        Align, Document, Paragraph, ParagraphStyle, Position, SEMIBOLD, SpanStyle, Vertical,
+    },
     paint::{Placement, TextArea, TextDefaults, WindowMeasure, layout_text, paint_layout},
 };
 use crate::media::tone::Brightness;
@@ -841,8 +843,8 @@ impl Render for RichEditor {
                 }
             }))
             .on_action::<ToggleBold>(cx.listener(|this, _, _, cx| {
-                let on = !this.current_style().bold.unwrap_or(this.defaults.bold);
-                this.update_style(cx, |style| style.bold = Some(on))
+                let on = this.defaults.weight_of(&this.current_style()) < SEMIBOLD;
+                this.update_style(cx, |style| style.set_bold(on))
             }))
             .on_action::<ToggleItalic>(cx.listener(|this, _, _, cx| {
                 let on = !this.current_style().italic;

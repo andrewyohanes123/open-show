@@ -10,16 +10,17 @@ mod stages;
 mod themes;
 
 use super::{
+    adjust_editor::{AdjustEditor, AdjustEvent},
     commands::{self, Command, Keys, Run, Scope, key_name},
     palette::{self, Appearance, palette},
     scale,
     shortcuts::{ShortcutsDialog, ShortcutsEvent},
     song_editor::{SongEditor, SongEditorEvent, Target},
-    theme_editor::{ThemeChanged, ThemeEditor},
+    theme_editor::{AdjustPicture, ThemeChanged, ThemeEditor},
     widgets::*,
 };
 use crate::{
-    app::{AppState, Cue, Item, Kind, Role, Screen, ScreenSetup},
+    app::{AppState, Cue, Item, Kind, Role, Screen, ScreenSetup, SlideView},
     db::{
         bibles::{Bible, Verse, book_name, parse_reference},
         media::MediaEntry,
@@ -137,6 +138,17 @@ enum Overlay {
     RemoveBible(Bible),
     /// Themes that get the style of the current one, and whether its colours, too.
     CopyStyle { chosen: Vec<usize>, colors: bool },
+    /// Brightness, contrast and colour of a picture or video.
+    Adjust { dialog: Entity<AdjustEditor>, _events: Subscription },
+}
+
+/// What an adjustment is for.
+#[derive(Clone, Copy)]
+enum Adjusted {
+    /// An entry of the library, and items that show it for itself.
+    Media(i64),
+    /// The picture behind the current theme.
+    Theme,
 }
 
 pub struct Shell {
@@ -165,9 +177,13 @@ pub struct Shell {
     media_selected: Option<i64>,
     trim: [Entity<InputState>; 2],
     presentations: Vec<(i64, Item)>,
-    /// Slide strips of the preview and live areas, and what they last showed.
+    /// The slides of the preview and live areas, and which one they last showed.
     strips: [(ScrollHandle, Option<usize>); 2],
+    /// What the wheel turned with Ctrl, until it is enough for another size.
+    wheel: f32,
     schedule_scroll: (ScrollHandle, Option<usize>),
+    song_scroll: UniformListScrollHandle,
+    verse_scroll: UniformListScrollHandle,
     theme_scroll: ScrollHandle,
     alert: Entity<InputState>,
     alert_target: AlertTarget,
@@ -214,6 +230,9 @@ impl Shell {
             cx.subscribe_in(&theme_editor, window, |this, _, changed: &ThemeChanged, window, cx| {
                 let theme = changed.0.clone();
                 this.configure(window, cx, |state| state.change_theme(state.theme, theme));
+            }),
+            cx.subscribe_in(&theme_editor, window, |this, _, asked: &AdjustPicture, window, cx| {
+                this.adjust(&asked.0, Adjusted::Theme, window, cx);
             }),
             cx.observe(&state, |this, _, cx| {
                 this.follow_slides(cx);
@@ -337,7 +356,10 @@ impl Shell {
             presentations: Vec::new(),
             theme_scroll: ScrollHandle::new(),
             strips: Default::default(),
+            wheel: 0.0,
             schedule_scroll: Default::default(),
+            song_scroll: UniformListScrollHandle::new(),
+            verse_scroll: UniformListScrollHandle::new(),
             alert,
             alert_target: AlertTarget::Live,
             menu_bar: AppMenuBar::new(cx),
@@ -762,6 +784,29 @@ impl Shell {
         }
     }
 
+    fn adjust(&mut self, media: &Media, what: Adjusted, window: &mut Window, cx: &mut Context<Self>) {
+        let dialog = cx.new(|cx| AdjustEditor::new(media, cx));
+        let path = media.path.clone();
+        let events = cx.subscribe_in(&dialog, window, move |this, _, event, window, cx| {
+            this.close_overlay(window, cx);
+            let AdjustEvent::Done(adjust) = *event else { return };
+            match what {
+                Adjusted::Theme => {
+                    this.theme_editor.update(cx, |editor, cx| editor.adjust(adjust, cx))
+                }
+                Adjusted::Media(id) => {
+                    let saved = this.state.read(cx).db.adjust_media(id, adjust);
+                    if this.report(saved, cx).is_some() {
+                        this.change(cx, |state| state.adjust_media(&path, adjust));
+                        this.load_media(cx);
+                        this.select_media(id, window, cx);
+                    }
+                }
+            }
+        });
+        self.open_overlay(Overlay::Adjust { dialog, _events: events }, window, cx);
+    }
+
     /// Puts the selected picture or video behind the text of the current theme.
     fn use_as_background(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(id) = self.media_selected else { return };
@@ -1151,14 +1196,6 @@ impl Shell {
                                     this.edit_entry(index, window, cx)
                                 })))
                         })
-                        .when(item.has_own_colors(), |this| {
-                            let tip = "Use the colour of the theme for all words";
-                            this.child(small(icon_button(("colors", index), "palette", tip, false))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    cx.stop_propagation();
-                                    this.use_theme_colors(index, cx)
-                                })))
-                        })
                         .child(
                             small(icon_button(("remove", index), "x", "Remove from the schedule", false))
                                 .on_click(cx.listener(move |this, _, _, cx| {
@@ -1191,8 +1228,6 @@ impl Shell {
                     .id("schedule")
                     .flex_1()
                     .min_h_0()
-                    .overflow_y_scroll()
-                    .track_scroll(&self.schedule_scroll.0)
                     .p_2()
                     .drag_over::<Dragged>(|style, _, _, _| style.bg(rgb(palette().raised)))
                     .on_drop(cx.listener(move |this, dragged: &Dragged, _, cx| {
@@ -1201,7 +1236,9 @@ impl Shell {
                     .children(rows)
                     .when(count == 0, |this| {
                         this.child(hint("Drag songs here, or press + in the library"))
-                    }),
+                    })
+                    .scrolls_down()
+                    .follow(&self.schedule_scroll.0),
             )
     }
 
@@ -1345,6 +1382,7 @@ impl Shell {
                     .collect::<Vec<_>>()
             }),
         )
+        .track_scroll(&self.song_scroll)
         .size_full();
         div()
             .size_full()
@@ -1413,7 +1451,15 @@ impl Shell {
                 )
             })
             .when(self.songs.is_empty(), |this| this.child(hint("No song matches")))
-            .child(div().flex_1().min_h_0().px_2().child(list))
+            .child(
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .px_3()
+                    .child(list)
+                    .child(scrollbars(&self.song_scroll, ScrollbarAxis::Vertical)),
+            )
     }
 
     fn media_list(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1476,6 +1522,15 @@ impl Shell {
                                 }),
                             ))
                     })
+                    .when_some(selected.filter(|_| visual), |this, entry| {
+                        let (id, media) = (entry.id, entry.media.clone());
+                        let adjusted = !media.adjust.is_plain();
+                        this.child(button("adjust", Some("sliders-horizontal"), "Adjust", adjusted)
+                            .tooltip(tip_of("Brightness, contrast and colour"))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.adjust(&media, Adjusted::Media(id), window, cx)
+                            })))
+                    })
                     .when(visual, |this| {
                         this.child(button("background", Some("palette"), "Use as background", false)
                             .on_click(cx.listener(|this, _, window, cx| {
@@ -1497,7 +1552,7 @@ impl Shell {
             )
             .child(grid("media-grid").children(tiles).when(self.media.is_empty(), |this| {
                 this.child(hint("Import pictures, videos or music to use them here"))
-            }))
+            }).scrolls_down())
     }
 
     fn schedule_preview(&mut self, cx: &mut Context<Self>) {
@@ -1561,7 +1616,7 @@ impl Shell {
             )
             .child(grid("deck-grid").children(tiles).when(self.presentations.is_empty(), |this| {
                 this.child(hint("Import a .pptx or .odp file to show its slides"))
-            }))
+            }).scrolls_down())
     }
 
     fn theme_list(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1617,7 +1672,7 @@ impl Shell {
                                     })))
                             }),
                     )
-                    .child(grid("theme-grid").track_scroll(&self.theme_scroll).children(tiles)),
+                    .child(grid("theme-grid").children(tiles).scrolls_down().follow(&self.theme_scroll)),
             )
             .child(self.theme_editor.clone())
     }
@@ -1698,7 +1753,7 @@ impl Shell {
                         .flex()
                         .flex_col()
                         .gap_1p5()
-                        .overflow_y_scroll()
+                        .pr_3()
                         .child(div().font_weight(FontWeight::SEMIBOLD).child(title))
                         .child(div().text_xs().text_color(rgb(palette().muted)).child(note))
                         .child(
@@ -1734,7 +1789,8 @@ impl Shell {
                                                 .on_click(normal))
                                         }),
                                 )
-                        }),
+                        })
+                        .scrolls_down(),
                 )
                 .when(audience, |this| {
                     this.child(
@@ -1751,17 +1807,19 @@ impl Shell {
                                     .id(("screen-themes", index))
                                     .flex_1()
                                     .min_h_0()
-                                    .overflow_y_scroll()
+                                    .pr_3()
                                     .child(look(0, "Theme of each item".into(), None))
                                     .children(names.iter().enumerate().map(|(at, name)| {
                                         look(at + 1, name.clone(), Some(name.clone()))
-                                    })),
+                                    }))
+                                    .scrolls_down(),
                             ),
                     )
                 })
         });
-        div().id("screens-list").size_full().flex().gap_3().px_3().pb_3().overflow_x_scroll()
+        div().id("screens-list").size_full().flex().gap_3().px_3().pb_3()
             .children(cards)
+            .scrolls_across()
     }
 }
 
@@ -1818,7 +1876,6 @@ fn grid(id: &'static str) -> Stateful<Div> {
         .gap_3()
         .px_3()
         .pb_3()
-        .overflow_y_scroll()
 }
 
 /// Height of a thumbnail.

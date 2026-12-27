@@ -245,8 +245,9 @@ impl Shell {
         let list = if recent.is_empty() {
             hint("Schedules you open or save appear here.").into_any_element()
         } else {
-            let list = div().id("recent-files").flex_1().min_h_0().overflow_y_scroll();
-            list.track_scroll(&home.scroll).px_2().pb_2().children(rows).into_any_element()
+            let list = div().id("recent-files").flex_1().min_h_0();
+            let list = list.pl_2().pr_3().pb_2().children(rows).scrolls_down();
+            list.follow(&home.scroll).into_any_element()
         };
         let choice = |glyph: &'static str, label: String, command: Command, on: bool| {
             let key = commands::hint(command, cx);

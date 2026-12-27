@@ -4,7 +4,7 @@ use super::{
     layout::{Fragment, Layout, Measure, fit_scale, layout},
     model::{Document, SpanStyle, Vertical},
 };
-use crate::media::tone::Brightness;
+use crate::{fonts, media::tone::Brightness};
 use gpui_kit::*;
 
 /// Slides are laid out in these units and scaled to whatever shows them. All
@@ -18,7 +18,7 @@ pub struct TextDefaults {
     pub family: SharedString,
     pub size: f32,
     pub color: u32,
-    pub bold: bool,
+    pub weight: u16,
 }
 
 impl TextDefaults {
@@ -26,11 +26,17 @@ impl TextDefaults {
         style.size.unwrap_or(self.size)
     }
 
+    pub fn weight_of(&self, style: &SpanStyle) -> u16 {
+        style.weight_on(self.weight)
+    }
+
+    pub fn family_of(&self, style: &SpanStyle) -> SharedString {
+        style.family.clone().map_or(self.family.clone(), SharedString::from)
+    }
+
     fn font_of(&self, style: &SpanStyle) -> Font {
-        let mut font = font(style.family.clone().map_or(self.family.clone(), SharedString::from));
-        if style.bold.unwrap_or(self.bold) {
-            font.weight = FontWeight::BOLD;
-        }
+        let mut font = font(self.family_of(style));
+        font.weight = FontWeight(self.weight_of(style).into());
         if style.italic {
             font.style = FontStyle::Italic;
         }
@@ -57,6 +63,7 @@ fn shape(
     color: Hsla,
     underline: bool,
 ) -> ShapedLine {
+    fonts::prepare(&font, window.text_system());
     let run = TextRun {
         len: text.len(),
         font,

@@ -566,6 +566,7 @@ impl Shell {
                     .collect::<Vec<_>>()
             }),
         )
+        .track_scroll(&self.verse_scroll)
         .size_full();
         div()
             .size_full()
@@ -575,13 +576,13 @@ impl Shell {
                     .id("versions")
                     .w(sized(240.0))
                     .flex_none()
-                    .px_2()
-                    .overflow_y_scroll()
+                    .px_3()
                     .children(versions)
                     .children(offers)
                     .when(self.versions.len() < 2, |this| {
                         this.child(hint("Pick a second translation to show both together"))
-                    }),
+                    })
+                    .scrolls_down(),
             )
             .child(
                 div()
@@ -627,7 +628,15 @@ impl Shell {
                     .when(nothing_found, |this| {
                         this.child(hint("No verse matches in the first translation"))
                     })
-                    .child(div().flex_1().min_h_0().px_2().child(list)),
+                    .child(
+                        div()
+                            .relative()
+                            .flex_1()
+                            .min_h_0()
+                            .px_3()
+                            .child(list)
+                            .child(scrollbars(&self.verse_scroll, ScrollbarAxis::Vertical)),
+                    ),
             )
     }
 }

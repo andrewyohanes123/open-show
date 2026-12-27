@@ -1,6 +1,6 @@
 //! Video and sound playback through GStreamer.
 
-use super::{Media, tone::Tone};
+use super::{Media, adjust::Adjust, proxy, tone::Tone};
 use anyhow::{Context as _, Result, bail, ensure};
 use gpui_kit::{Context, RenderImage, SharedString, Task};
 use gstreamer::{self as gst, prelude::*};
@@ -8,7 +8,7 @@ use gstreamer_app::{AppSink, AppSinkCallbacks};
 use gstreamer_video::{VideoFrameRef, VideoInfo, prelude::*};
 use smallvec::smallvec;
 use std::{
-    path::Path,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -22,6 +22,8 @@ type Pictures = Vec<(Tone, image::RgbaImage)>;
 #[derive(Default)]
 struct Shared {
     tones: Vec<Tone>,
+    /// The file has the adjustment in it already.
+    baked: bool,
     /// The newest frame, until the window takes it.
     latest: Option<Pictures>,
     /// The frame it was made from, in case another tone is needed while the
@@ -106,17 +108,21 @@ fn pixels(sample: &gst::Sample) -> Option<image::RgbaImage> {
 
 /// The frame in each tone. Slow enough to matter; not for the main thread
 /// while a video is running.
-fn toned(sample: &gst::Sample, tones: &[Tone]) -> Option<Pictures> {
+fn toned(sample: &gst::Sample, tones: &[Tone], baked: bool) -> Option<Pictures> {
     let plain = pixels(sample)?;
+    let apply = |tone: &Tone, picture: &mut image::RgbaImage| match baked {
+        true => tone.with(Adjust::default()).apply(picture),
+        false => tone.apply(picture),
+    };
     let mut pictures = Vec::with_capacity(tones.len());
     let (last, others) = tones.split_last()?;
     for tone in others {
         let mut picture = plain.clone();
-        tone.apply(&mut picture);
+        apply(tone, &mut picture);
         pictures.push((*tone, picture));
     }
     let mut picture = plain;
-    last.apply(&mut picture);
+    apply(last, &mut picture);
     pictures.push((*last, picture));
     Some(pictures)
 }
@@ -144,6 +150,8 @@ pub struct Player {
     pub media: Media,
     /// Backgrounds repeat; a clip shown for itself plays once and holds.
     pub looping: bool,
+    /// Whether a copy is played that has the adjustment in it already.
+    pub baked: bool,
     /// The current frame in every tone the screens need.
     frames: Vec<(Tone, Arc<RenderImage>)>,
     pub error: Option<SharedString>,
@@ -157,8 +165,11 @@ pub struct Player {
 
 impl Player {
     pub fn new(media: Media, looping: bool, tones: Vec<Tone>, cx: &mut Context<Self>) -> Self {
-        let latest = Arc::new(Mutex::new(Shared { tones, ..Shared::default() }));
-        let (pipeline, error) = match start(&media, looping, &latest) {
+        let copy = proxy::find(&media.path, true, media.adjust, cx);
+        let baked = copy.is_some();
+        let latest = Arc::new(Mutex::new(Shared { tones, baked, ..Shared::default() }));
+        let path = copy.as_ref().unwrap_or(&media.path);
+        let (pipeline, error) = match start(path, looping, &latest) {
             Ok(pipeline) => (Some(pipeline), None),
             Err(error) => (None, Some(format!("{error:#}").into())),
         };
@@ -180,6 +191,7 @@ impl Player {
         Self {
             media,
             looping,
+            baked,
             frames: Vec::new(),
             error,
             pipeline,
@@ -202,7 +214,7 @@ impl Player {
             return;
         }
         // The next frame may take a while, or never come if this is paused.
-        let pictures = shared.sample.as_ref().and_then(|sample| toned(sample, &tones));
+        let pictures = shared.sample.as_ref().and_then(|sample| toned(sample, &tones, shared.baked));
         shared.tones = tones;
         shared.latest = None;
         drop(shared);
@@ -248,19 +260,46 @@ impl Player {
         }
     }
 
+    /// Starts again from another file with the same content: the copy, or
+    /// without one the original. The last frame stays until there is a new one.
+    fn change_file(&mut self, copy: Option<PathBuf>, cx: &mut Context<Self>) {
+        self.baked = copy.is_some();
+        // The old one first, so it cannot deliver frames any more.
+        self.pipeline = None;
+        if let Ok(mut shared) = self.latest.lock() {
+            (shared.baked, shared.latest, shared.sample) = (self.baked, None, None);
+        }
+        self.started = false;
+        match start(copy.as_ref().unwrap_or(&self.media.path), self.looping, &self.latest) {
+            Ok(pipeline) => {
+                if self.paused {
+                    let _ = pipeline.0.set_state(gst::State::Paused);
+                }
+                self.pipeline = Some(pipeline);
+            }
+            Err(error) => self.error = Some(format!("{error:#}").into()),
+        }
+        cx.notify();
+    }
+
     fn tick(&mut self, cx: &mut Context<Self>) {
         let Some(pipeline) = &self.pipeline else { return };
-        let (mut ended, mut ready) = (false, false);
+        let (mut ended, mut ready, mut damaged) = (false, false, false);
         while let Some(message) = pipeline.0.bus().and_then(|bus| bus.pop()) {
             match message.view() {
                 gst::MessageView::Eos(_) => ended = true,
                 gst::MessageView::AsyncDone(_) => ready = true,
+                gst::MessageView::Error(_) if self.baked => damaged = true,
                 gst::MessageView::Error(error) => {
                     self.error = Some(explain(error.error().to_string(), &self.media.path).into());
                     cx.notify();
                 }
                 _ => {}
             }
+        }
+        if damaged {
+            proxy::reject(&self.media.path, self.media.adjust, cx);
+            return self.change_file(None, cx);
         }
         if ready && !self.started {
             // Seeking only works once the stream is known.
@@ -277,7 +316,13 @@ impl Player {
             .is_some_and(|(end, position)| position.mseconds() >= end);
         if (ended || past_end) && !self.finished {
             if self.looping {
-                self.rewind();
+                // The copy may be ready by now, and here nobody sees the change.
+                let adjust = self.media.adjust;
+                let copy = proxy::find(&self.media.path, true, adjust, cx);
+                match copy.filter(|_| !self.baked) {
+                    Some(copy) => self.change_file(Some(copy), cx),
+                    None => self.rewind(),
+                }
             } else {
                 self.finished = true;
                 self.paused = true;
@@ -292,7 +337,7 @@ impl Player {
     }
 }
 
-fn start(media: &Media, looping: bool, latest: &Latest) -> Result<Pipeline> {
+fn start(path: &Path, looping: bool, latest: &Latest) -> Result<Pipeline> {
     gst::init()?;
     let sink = sink("BGRA");
     let latest = latest.clone();
@@ -300,11 +345,10 @@ fn start(media: &Media, looping: bool, latest: &Latest) -> Result<Pipeline> {
         AppSinkCallbacks::builder()
             .new_sample(move |sink| {
                 let sample = sink.pull_sample().map_err(|_| gst::FlowError::Eos)?;
-                let Ok(tones) = latest.lock().map(|shared| shared.tones.clone()) else {
-                    return Ok(gst::FlowSuccess::Ok);
-                };
+                let wanted = latest.lock().map(|shared| (shared.tones.clone(), shared.baked));
+                let Ok((tones, baked)) = wanted else { return Ok(gst::FlowSuccess::Ok) };
                 // Not while the lock is held, or the window would wait for it.
-                let pictures = toned(&sample, &tones);
+                let pictures = toned(&sample, &tones, baked);
                 if let Ok(mut shared) = latest.lock() {
                     // The tones may have changed since.
                     shared.latest = pictures.filter(|_| shared.tones == tones);
@@ -315,9 +359,9 @@ fn start(media: &Media, looping: bool, latest: &Latest) -> Result<Pipeline> {
             .build(),
     );
     // A background must not talk over the congregation.
-    let pipeline = pipeline(&media.path, &sink, looping)?;
+    let pipeline = pipeline(path, &sink, looping)?;
     if pipeline.0.set_state(gst::State::Playing).is_err() {
-        bail!("playback could not start: {}", failure(&pipeline, &media.path));
+        bail!("playback could not start: {}", failure(&pipeline, path));
     }
     Ok(pipeline)
 }
@@ -325,12 +369,11 @@ fn start(media: &Media, looping: bool, latest: &Latest) -> Result<Pipeline> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::media::MediaKind;
 
     #[test]
     fn a_missing_file_is_named() {
-        let gone = Media::new("/nowhere/gone.webm".into(), MediaKind::Video);
-        let error = start(&gone, true, &Latest::default()).err().unwrap().to_string();
+        let gone = Path::new("/nowhere/gone.webm");
+        let error = start(gone, true, &Latest::default()).err().unwrap().to_string();
         assert_eq!(error, "gone.webm is not on this computer");
     }
 }

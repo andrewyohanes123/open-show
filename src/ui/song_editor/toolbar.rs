@@ -2,30 +2,13 @@
 
 use super::*;
 use crate::{
-    text::{model::SpanStyle, ruler::Unit},
-    ui::font_picker::font_picker,
+    text::{model::{SEMIBOLD, SpanStyle}, ruler::Unit},
+    ui::{
+        colors::{COLORS, more_colors, swatch},
+        font_picker::{font_picker, weight_picker},
+    },
 };
 use gpui_kit::component::slider::Slider;
-
-const COLORS: [u32; 6] = [0xffffff, 0xffe08a, 0xffb199, 0x9be7d8, 0xa9c8ff, 0x1c1a1f];
-
-/// A round colour to choose; without a colour it stands for "none".
-fn swatch(id: impl Into<ElementId>, color: Option<u32>, current: bool) -> Stateful<Div> {
-    div()
-        .id(id)
-        .flex_none()
-        .size_5()
-        .rounded_full()
-        .cursor_pointer()
-        .border_2()
-        .border_color(rgb(if current { palette().accent } else { palette().line }))
-        .map(|this| match color {
-            Some(color) => this.bg(rgb(color)),
-            None => this.tooltip(tip_of("None")).flex().items_center().justify_center().child(
-                div().w_3().h(px(2.0)).bg(rgb(palette().live)),
-            ),
-        })
-}
 
 impl SongEditor {
     pub(super) fn command_bar(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -132,6 +115,7 @@ impl SongEditor {
             (true, _) => bar
                 .child(divider())
                 .child(font_picker(&self.font))
+                .child(self.weights(cx))
                 .children(self.text_tools(cx)),
             (false, Some((object, Content::Shape { fill, line, .. }))) => {
                 let tools = self.shape_tools(*fill, *line, object.opacity, cx);
@@ -169,11 +153,33 @@ impl SongEditor {
                 })
             }))
         }))
+        .when(self.has_own_colors(), |this| {
+            this.child(divider()).child(
+                button("all-theme-colors", Some("palette"), "Use the theme's colours", false)
+                    .tooltip(tip_of("Lets all words on all slides have the colour of the theme"))
+                    .on_click(cx.listener(|this, _, _, cx| this.use_theme_colors(cx))),
+            )
+        })
         .when(self.deck && self.selected.is_some(), |this| {
             this.child(divider())
                 .child(tool(Command::BringForward, "bring-to-front"))
                 .child(tool(Command::SendBackward, "send-to-back"))
         })
+        .when_some(
+            object.and_then(|object| match object.content {
+                Content::Picture { adjust, .. } => Some(!adjust.is_plain()),
+                _ => None,
+            }),
+            |this, adjusted| {
+                this.child(
+                    button("adjust", Some("sliders-horizontal"), "Adjust", adjusted)
+                        .tooltip(tip_of("Brightness, contrast and colour of the picture"))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.adjust_picture(window, cx)
+                        })),
+                )
+            },
+        )
         .when(object.is_some(), |this| {
             this.child(tool(Command::Duplicate, "copy")).child(
                 icon_button("delete-object", "trash", "Delete (Del)", false).on_click(
@@ -185,11 +191,31 @@ impl SongEditor {
         })
     }
 
+    /// The weight of the words under the caret or selected.
+    fn weights(&self, cx: &Context<Self>) -> impl IntoElement {
+        let editor = self.editor.read(cx);
+        let style = editor.current_style();
+        let (family, weight) = (editor.defaults.family_of(&style), editor.defaults.weight_of(&style));
+        let editor = self.editor.clone();
+        let choose = move |weight, _: &mut Window, cx: &mut App| {
+            editor.update(cx, |editor, cx| {
+                editor.update_style(cx, |style| style.set_weight(weight))
+            })
+        };
+        // The keyboard is for the words again, once the menu is gone.
+        let this = cx.entity();
+        weight_picker(&family, weight, choose, move |window, cx| {
+            this.update(cx, |_, cx| {
+                cx.on_next_frame(window, |this, window, cx| this.take_focus(window, cx))
+            })
+        })
+    }
+
     fn text_tools(&self, cx: &Context<Self>) -> Vec<AnyElement> {
         let editor = self.editor.read(cx);
         let (style, align) = (editor.current_style(), editor.paragraph_style().align);
         let size = style.size.unwrap_or(editor.defaults.size);
-        let bold = style.bold.unwrap_or(editor.defaults.bold);
+        let bold = editor.defaults.weight_of(&style) >= SEMIBOLD;
         let aligned = |command: Command, glyph, value: Align| {
             let editor = self.editor.clone();
             button(command.id(), Some(glyph), "", align == value)
@@ -219,7 +245,7 @@ impl SongEditor {
         let gap = || divider().into_any_element();
         let unit = self.ruler.read(cx).unit;
         let mut tools = vec![
-            styled(Command::Bold, "bold", bold, |style, on| style.bold = Some(on)),
+            styled(Command::Bold, "bold", bold, SpanStyle::set_bold),
             styled(Command::Italic, "italic", style.italic, |style, on| style.italic = on),
             styled(Command::Underline, "underline", style.underline, |s, on| s.underline = on),
             gap(),
@@ -228,14 +254,31 @@ impl SongEditor {
             resize("larger", "A+", "Larger", 2.0),
             gap(),
         ];
-        tools.extend(COLORS.into_iter().enumerate().map(|(index, color)| {
-            let editor = self.editor.clone();
-            swatch(("color", index), Some(color), style.color == Some(color))
-                .on_click(move |_, _, cx| {
-                    editor.update(cx, |e, cx| e.update_style(cx, |s| s.color = Some(color)))
-                })
-                .into_any_element()
-        }));
+        let theme = style.color.is_none();
+        tools.push(
+            div()
+                .id("theme-color")
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap_1()
+                .pl_0p5()
+                .pr_2()
+                .py_0p5()
+                .rounded_full()
+                .cursor_pointer()
+                .border_1()
+                .border_color(rgb(if theme { palette().accent } else { palette().line }))
+                .hover(|style| style.bg(rgb(palette().raised)))
+                .tooltip(tip_of("Use the theme's colour for the selected words"))
+                .child(div().size_4().rounded_full().border_1()
+                    .border_color(rgb(palette().line))
+                    .bg(rgb(editor.defaults.color)))
+                .child(div().text_xs().child("Theme"))
+                .on_click(cx.listener(|this, _, _, cx| this.paint(Paint::Words, None, cx)))
+                .into_any_element(),
+        );
+        tools.extend(self.swatches(Paint::Words, style.color, cx));
         tools.extend([
             gap(),
             aligned(Command::AlignLeft, "text-align-start", Align::Left),
@@ -260,6 +303,35 @@ impl SongEditor {
         tools
     }
 
+    /// The colours for one thing: a few to choose at once, and all others.
+    fn swatches(
+        &self,
+        paint: Paint,
+        current: Option<u32>,
+        cx: &Context<Self>,
+    ) -> impl Iterator<Item = AnyElement> + use<> {
+        let (id, tip) = match paint {
+            Paint::Words => ("color", "More colours for the words"),
+            Paint::Fill => ("fill", "More colours to fill the shape"),
+            Paint::Outline => ("line", "More colours for the outline"),
+        };
+        let none = (paint != Paint::Words).then_some(None);
+        // One from the picker is shown beside the others.
+        let own = current.filter(|color| !COLORS.contains(color)).map(Some);
+        let choice = |(index, color): (usize, Option<u32>)| {
+            swatch((id, index), color, current == color)
+                .on_click(cx.listener(move |this, _, _, cx| this.paint(paint, color, cx)))
+                .into_any_element()
+        };
+        let mut swatches: Vec<AnyElement> =
+            none.into_iter().chain(COLORS.map(Some)).enumerate().map(choice).collect();
+        let more = more_colors((id, 98_usize), tip, &self.pickers[paint as usize]);
+        swatches.push(more.into_any_element());
+        // After the picker, which must not move while it is open.
+        swatches.extend(own.map(|color| choice((99, color))));
+        swatches.into_iter()
+    }
+
     fn shape_tools(
         &self,
         fill: Option<u32>,
@@ -269,21 +341,6 @@ impl SongEditor {
     ) -> Vec<AnyElement> {
         let name = |name: &'static str| {
             div().px_1().text_sm().text_color(rgb(palette().muted)).child(name).into_any_element()
-        };
-        let choices = |id: &'static str, current: Option<u32>, outline: bool| {
-            let colors = [None].into_iter().chain(COLORS.map(Some)).enumerate();
-            let swatches = colors.map(move |(index, color)| {
-                swatch((id, index), color, current == color)
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.change_object(cx, |object| {
-                            if let Content::Shape { fill, line, .. } = &mut object.content {
-                                *(if outline { line } else { fill }) = color;
-                            }
-                        })
-                    }))
-                    .into_any_element()
-            });
-            swatches.collect::<Vec<_>>()
         };
         let fade = |id: &'static str, label, tip, by: f32| {
             button(id, None, label, false)
@@ -296,9 +353,9 @@ impl SongEditor {
                 .into_any_element()
         };
         let mut tools = vec![name("Fill")];
-        tools.extend(choices("fill", fill, false));
+        tools.extend(self.swatches(Paint::Fill, fill, cx));
         tools.extend([divider().into_any_element(), name("Outline")]);
-        tools.extend(choices("line", line, true));
+        tools.extend(self.swatches(Paint::Outline, line, cx));
         tools.extend([
             divider().into_any_element(),
             name("Opacity"),

@@ -2,7 +2,7 @@
 //! bar, and what each command does.
 
 use super::*;
-use crate::app::Preferences;
+use crate::{app::Preferences, media::proxy};
 use gpui_kit::component::{GlobalState, TitleBar};
 
 /// Below this width the command bar shows only icons.
@@ -316,6 +316,9 @@ impl Shell {
                 this.alert.update(cx, |alert, cx| alert.focus(window, cx));
             }
             Some(Overlay::Bible(form)) => form.focus(window, cx),
+            Some(Overlay::Adjust { dialog, .. }) => {
+                dialog.update(cx, |dialog, cx| dialog.focus(window, cx));
+            }
             _ => {}
         });
         cx.notify();
@@ -513,6 +516,7 @@ impl Shell {
                 div().max_w(sized(400.0)).truncate().text_color(rgb(palette().live)).child(error)
             }))
             .children(alerts)
+            .children(proxy::is_working(cx).then_some("Preparing adjusted pictures and videos…"))
             .child(output)
             .child(format!("{} songs", self.songs.len()))
             .child(
@@ -547,6 +551,7 @@ impl Shell {
             Overlay::CopyStyle { chosen, colors } => {
                 self.copy_style_dialog(chosen, *colors, cx).into_any_element()
             }
+            Overlay::Adjust { dialog, .. } => dialog.clone().into_any_element(),
         })
     }
 }

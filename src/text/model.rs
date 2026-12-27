@@ -24,17 +24,46 @@ pub enum Vertical {
     Bottom,
 }
 
+/// Weights as fonts count them, from 100 to 900.
+pub const REGULAR: u16 = 400;
+/// From here on letters are bold.
+pub const SEMIBOLD: u16 = 600;
+pub const BOLD: u16 = 700;
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SpanStyle {
     /// `None` follows the slide theme, which may be bold itself.
     pub bold: Option<bool>,
+    /// More exact than `bold`, which versions up to 0.5 go by.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub weight: Option<u16>,
     pub italic: bool,
     pub underline: bool,
     /// `None` inherits from the slide theme.
     pub size: Option<f32>,
     pub color: Option<u32>,
     pub family: Option<String>,
+}
+
+impl SpanStyle {
+    /// How heavy the letters are on a theme of this weight.
+    pub fn weight_on(&self, theme: u16) -> u16 {
+        match (self.weight, self.bold) {
+            (Some(weight), _) => weight,
+            (None, Some(true)) => theme.max(BOLD),
+            (None, Some(false)) if theme >= SEMIBOLD => REGULAR,
+            _ => theme,
+        }
+    }
+
+    pub fn set_weight(&mut self, weight: u16) {
+        (self.bold, self.weight) = (Some(weight >= SEMIBOLD), Some(weight));
+    }
+
+    pub fn set_bold(&mut self, on: bool) {
+        (self.bold, self.weight) = (Some(on), None);
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -183,6 +212,17 @@ impl Document {
         Position { paragraph, offset: self.paragraphs[paragraph].text.len() }
     }
 
+    /// Whether some words have a colour of their own, which no theme changes.
+    pub fn has_own_colors(&self) -> bool {
+        let mut spans = self.paragraphs.iter().flat_map(|paragraph| &paragraph.spans);
+        spans.any(|span| span.style.color.is_some())
+    }
+
+    /// Changes the look of all words.
+    pub fn restyle(&mut self, change: impl Fn(&mut SpanStyle)) {
+        self.update_spans(Position::default()..self.end(), change);
+    }
+
     /// Replaces a range with text and returns the caret after it. New
     /// paragraphs inherit the alignment and indents of the one they split.
     pub fn replace(&mut self, range: Range<Position>, text: &str, style: &SpanStyle) -> Position {
@@ -285,6 +325,33 @@ mod tests {
     }
 
     #[test]
+    fn weights_are_kept_and_older_versions_see_bold() {
+        let mut style = SpanStyle::default();
+        style.set_weight(800);
+        let saved = serde_json::to_value(&style).unwrap();
+        assert_eq!((&saved["bold"], &saved["weight"]), (&true.into(), &800.into()));
+        assert_eq!(serde_json::from_value::<SpanStyle>(saved).unwrap(), style);
+        style.set_weight(300);
+        assert_eq!(serde_json::to_value(&style).unwrap()["bold"], false);
+        // As older versions wrote it, and still do for whatever has no weight.
+        let old: SpanStyle = serde_json::from_str(r#"{"bold":true}"#).unwrap();
+        assert_eq!((old.weight, old.weight_on(REGULAR)), (None, BOLD));
+        assert!(serde_json::to_value(&old).unwrap().get("weight").is_none());
+    }
+
+    #[test]
+    fn bold_goes_with_the_weight_of_the_theme() {
+        let bold = |bold| SpanStyle { bold, ..SpanStyle::default() };
+        assert_eq!([REGULAR, 300, 900].map(|theme| bold(None).weight_on(theme)), [400, 300, 900]);
+        assert_eq!([REGULAR, 300, 900].map(|theme| bold(Some(true)).weight_on(theme)), [700, 700, 900]);
+        assert_eq!([BOLD, 300, 900].map(|theme| bold(Some(false)).weight_on(theme)), [400, 300, 400]);
+        let mut style = SpanStyle::default();
+        style.set_weight(800);
+        style.set_bold(false);
+        assert_eq!(style.weight_on(REGULAR), REGULAR, "Ctrl+B takes the weight back");
+    }
+
+    #[test]
     fn a_document_splits_between_and_within_lines() {
         let text = "one\ntwo words\nthree";
         let split = |paragraph, offset| {
@@ -331,6 +398,17 @@ mod tests {
         assert_eq!(doc.paragraphs[1].style_at(4).bold, None);
         let json = serde_json::to_string(&doc).unwrap();
         assert_eq!(serde_json::from_str::<Document>(&json).unwrap(), doc);
+    }
+
+    #[test]
+    fn words_go_back_to_the_colour_of_the_theme() {
+        let mut document = Document::from_plain("one two\nthree");
+        let plain = document.clone();
+        document.update_spans(at(0, 4)..at(1, 2), |style| style.color = Some(0xff0000));
+        assert!(document.has_own_colors());
+        document.restyle(|style| style.color = None);
+        assert!(!document.has_own_colors());
+        assert_eq!(document, plain);
     }
 
     #[test]

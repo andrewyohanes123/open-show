@@ -25,6 +25,9 @@ jiff = "0.2"
 hayro = "0.10"
 anyhow = "1"
 crc32fast = "1"
+# Both as GPUI has them.
+fontdb = "0.24"
+skrifa = "0.50"
 async-channel = "2"
 
 # As GPUI has them; used for file dialogs that start in a certain folder.

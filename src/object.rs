@@ -1,9 +1,12 @@
 //! Things placed on a slide beside its own words: text boxes, pictures and
 //! shapes. All measures are in slide points.
 
-use crate::text::{
-    model::{Document, Vertical},
-    paint::{Placement, TextArea, TextDefaults, layout_text, paint_layout},
+use crate::{
+    media::adjust::Adjust,
+    text::{
+        model::{Document, Vertical},
+        paint::{Placement, TextArea, TextDefaults, layout_text, paint_layout},
+    },
 };
 use gpui_kit::*;
 use serde::{Deserialize, Serialize};
@@ -140,6 +143,8 @@ pub enum Content {
     },
     Picture {
         path: PathBuf,
+        #[serde(default, skip_serializing_if = "Adjust::is_plain")]
+        adjust: Adjust,
     },
     Shape {
         shape: Shape,
@@ -165,6 +170,10 @@ fn solid() -> f32 {
 impl Object {
     pub fn new(frame: Frame, content: Content) -> Self {
         Self { frame, content, opacity: 1.0 }
+    }
+
+    pub fn picture(frame: Frame, path: PathBuf) -> Self {
+        Self::new(frame, Content::Picture { path, adjust: Adjust::default() })
     }
 
     pub fn document(&self) -> Option<&Document> {

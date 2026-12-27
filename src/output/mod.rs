@@ -47,6 +47,8 @@ pub struct OutputView {
     frames: Vec<(EntityId, Subscription)>,
     focus: FocusHandle,
     run: Runner,
+    /// How many pixels it has, as far as the state knows.
+    seen: Option<(u32, u32)>,
     _observer: Subscription,
     _clock: Task<()>,
 }
@@ -172,6 +174,7 @@ impl OutputView {
             state,
             display,
             ratio,
+            seen: None,
             previous: current.clone(),
             current,
             generation: 0,
@@ -183,6 +186,11 @@ impl OutputView {
             _clock: clock,
         };
         this.follow_players(cx);
+        let id = cx.entity_id();
+        cx.on_release(move |this, cx| {
+            this.state.update(cx, |state, cx| state.set_output(id, None, cx));
+        })
+        .detach();
         this
     }
 
@@ -304,6 +312,16 @@ impl Render for OutputView {
         let ratio = setup.ratio.or(self.ratio);
         let ratio = ratio.unwrap_or_else(|| Ratio::of(window.viewport_size()));
         let look = (ratio, setup.brightness);
+        let pixels = window.viewport_size().map(|side| {
+            (f32::from(side) * window.scale_factor()).round().max(0.0) as u32
+        });
+        let seen = (!stage).then_some((pixels.width, pixels.height));
+        if self.seen != seen {
+            self.seen = seen;
+            let (state, id) = (self.state.clone(), cx.entity_id());
+            // Not while everything is being painted.
+            cx.defer(move |cx| state.update(cx, |state, cx| state.set_output(id, seen, cx)));
+        }
         let unit = Unit::of_window(window);
         let moving = |picture: &Picture| match picture {
             Picture::Slide(content) => {

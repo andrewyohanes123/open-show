@@ -1,11 +1,14 @@
 //! Pictures, video, sound and imported PowerPoint files.
 
+pub mod adjust;
 pub mod look;
 mod pdf;
 pub mod player;
+pub mod proxy;
 pub mod tone;
 
 use crate::db::data_dir;
+use adjust::Adjust;
 use anyhow::{Context as _, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -33,11 +36,21 @@ pub struct Media {
     /// A frame saved when the video was imported.
     #[serde(default)]
     pub poster: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Adjust::is_plain")]
+    pub adjust: Adjust,
 }
 
 impl Media {
     pub fn new(path: PathBuf, kind: MediaKind) -> Self {
-        Self { path, kind, trim_start_ms: 0, trim_end_ms: None, poster: None }
+        let adjust = Adjust::default();
+        Self { path, kind, trim_start_ms: 0, trim_end_ms: None, poster: None, adjust }
+    }
+
+    /// Whether it plays in the same way, however it is adjusted.
+    pub fn plays_like(&self, other: &Self) -> bool {
+        self.path == other.path
+            && self.kind == other.kind
+            && (self.trim_start_ms, self.trim_end_ms) == (other.trim_start_ms, other.trim_end_ms)
     }
 
     /// The picture that stands for this media when it is not playing.

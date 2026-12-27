@@ -128,7 +128,7 @@ impl Shell {
                             })),
                     ),
             )
-            .child(grid("style-grid").flex_initial().px_5().children(tiles))
+            .child(grid("style-grid").flex_initial().px_5().children(tiles).scrolls_down())
             .child(
                 dialog_buttons()
                     .child(outlined(button("style-cancel", None, "Cancel", false)).on_click(

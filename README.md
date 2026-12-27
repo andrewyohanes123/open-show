@@ -71,6 +71,8 @@ In Live mode only selecting an item, or choosing or changing its theme, changes 
 
 **Song credits** on the Live panel shows or hides the line with the song's number, author and copyright. It starts hidden. Some song licences, such as CCLI's, require that line on the screen. Bible references always stay.
 
+**View** in the heading of Preview and of Live changes how the slides are shown, much like the icon sizes of Windows Explorer: one large slide with a strip below, four sizes of tiles, or a list with the first line of each slide. `Ctrl` + scroll over the tiles steps through the sizes. Both panels remember their own choice.
+
 The controls are a little smaller on screens of up to 1080p, and wherever the system enlarges everything by a fraction such as 125%.
 
 OpenShow remembers the mode, song credits, window and panel sizes, library tab, chosen Bibles, last folder and recent schedules. It never turns the output on by itself when it starts.
@@ -87,12 +89,13 @@ Slides of a presentation that only have text grow in the same way. Slides with p
 
 ### Schedule files
 
-A saved schedule is one `.openshow` file with everything in it: the songs and slides, their themes, and every picture, video and sound they use. Copy that file to another computer and open it there. Its themes are added to the **Themes** tab if that computer does not have them yet, and its files are kept in the library folder under `received`.
+A saved schedule is one `.openshow` file with everything in it: the songs and slides, their themes and fonts, and every picture, video and sound they use. Copy that file to another computer and open it there. Its themes are added to the **Themes** tab if that computer does not have them yet, and its files are kept in the library folder under `received`.
 
 - Double-click the file to open it. If OpenShow is already running, it opens there. Either way it asks before unsaved changes are lost.
-- The four backgrounds that come with OpenShow are not copied into the file, because every OpenShow has them.
-- Fonts are not in the file. Choose *Liberation Sans* for the same look everywhere, see below.
-- Schedules saved by version 0.3.1 or older still open. Save them once more to put their files inside. Older versions cannot open the new files.
+- Everything in it is packed with the algorithm of gzip. Sounds and uncompressed pictures get much smaller; most videos and photos are packed tightly already and keep their size. The first save with a long video takes a while, later ones are quick.
+- Fonts are in the file, too. A computer that does not have them uses them inside OpenShow only; nothing is installed. Fonts whose maker does not allow this, and very large ones, are left out. The status bar names them when you save.
+- An adjusted picture or video goes into the file as it is, together with the adjustment.
+- Schedules of every older version still open. Those of 0.3.1 or older do not have their files inside; save them once more to add them. Versions 0.4.0 and 0.5.0 can open new schedules, too, but without fonts that are not on that computer and without adjustments. Versions before that cannot.
 
 ### Themes and backgrounds
 
@@ -100,22 +103,33 @@ Click a theme in the **Themes** tab to use it for the selected item and for what
 
 - *Text border* draws a line around the letters, which keeps them readable on any background. *Slide border* draws one along the edge of the slide. Until you choose a colour for them, they take one that suits the text.
 - *Use for all items* gives the whole schedule the current theme. Pictures, videos and imported slides stay as they are.
-- *Copy style* gives other themes the font, size, margin, bold, shadow and borders of the current one, and its colours if you like. They keep their names and backgrounds.
-- The palette beside an item in the schedule appears when some of its words have a colour of their own. It lets them all have the colour of the theme.
+- *Copy style* gives other themes the font, weight, size, margin, shadow and borders of the current one, and its colours if you like. They keep their names and backgrounds.
+- *Use the theme's colours in the selected item* in the **Schedule** menu lets all words of an item have the colour of the theme, also those with a colour of their own.
 
 *Undo* in the status bar, or `Ctrl+Z`, takes back a theme for all items and the colours of an item, up to 20 steps, as long as the schedule was not changed in another way since.
 
-The font list shows the fonts of the computer. *Liberation Sans*, which has the measurements of Arial, comes with OpenShow, so choose it for a schedule that has to look the same on every computer.
+The font list shows the fonts of the computer. The list beside it has the weights of the chosen font, from *Thin* to *Black*, as far as it has them. Two fonts come with OpenShow, so they are there on every computer: *Liberation Sans*, which has the measurements of Arial, and *Inter*, which has every weight and is easy to read from afar.
 
 *New from picture or video* in the **Themes** tab makes a theme from each file you choose. OpenShow picks dark or light text and dims the picture just enough to keep the words readable. You can change both, and *Automatic* brings its choice back.
 
 Four moving backgrounds are included: doves in blue and gold, and Bethlehem under the star at dusk and by night. Three more, *Drift*, *Embers* and *Waves*, are drawn in the colours of the theme.
+
+### Adjust pictures and videos
+
+*Adjust* changes the brightness, contrast, colour and warmth of a picture or video. *Colour* goes from black and white to vivid, *Warmth* from a cool blue to a warm orange. You find it in the **Media** tab, beside *Picture* in the theme editor, and above a slide when a picture on it is selected. The file itself is never changed, and *Reset* brings the original look back.
+
+- In the **Media** tab it also changes the items in the schedule that show that file. A theme keeps an adjustment of its own.
+- OpenShow then prepares an adjusted copy in the background, no larger than the audience's screen. It takes much less work to play, which helps slow computers. Until the copy is ready, the original is adjusted while it plays.
+- Turn the output on once at the projector you use, so OpenShow knows its size, and open the schedule a few minutes before the service. No copies are made while a video plays on the screens, so nothing disturbs it.
+- Videos longer than 20 minutes and GIF files get no copy. Copies are kept in the library folder under `proxies`. Those not used for 30 days are deleted, and you can delete that folder at any time.
 
 ### The editor
 
 Click a text to edit it, or anything else to move it. Drag the handles to resize; objects snap to the slide's edges and centre, and to each other. Imported PowerPoint slides are pictures, but you can put text boxes, pictures and shapes on top of them.
 
 Zoom from 25% to 400% with `Ctrl` + scroll, the slider, or the keys below. Drag with the middle mouse button to move around, or hold `Space` and drag. While you are writing, press `Esc` first, because `Space` types a space.
+
+Words, shapes and outlines have twelve colours to choose from. The pipette beside them opens all others. *Theme* gives the selected words the colour of the theme again, and *Use the theme's colours* does so for all words on all slides.
 
 The ruler above the slide sets the selected paragraph's left and right indent, first line and tab stops. Click `cm` to switch to inches.
 
@@ -215,6 +229,7 @@ Themes, fonts, Bibles, and schedule items other than songs and media are not imp
 | Bethlehem by night | Sky adapted from [ESO/B.Tafreshi](https://www.eso.org/public/videos/uhd_bt_paranal_03/) | CC BY 4.0 |
 | Selawik font | [Microsoft](https://github.com/microsoft/Selawik) | SIL OFL 1.1 |
 | Liberation Sans font | [Liberation Fonts](https://github.com/liberationfonts/liberation-fonts) 2.1.5 | SIL OFL 1.1 |
+| Inter font | [The Inter Project Authors](https://github.com/rsms/inter) 4.1, unchanged | SIL OFL 1.1 |
 | Lucide icons | From GPUI Kit | ISC |
 | [GStreamer](https://gstreamer.freedesktop.org) and FFmpeg | Only in the Windows packages, unchanged | LGPL, see the `licenses` folder |
 

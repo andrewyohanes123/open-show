@@ -89,6 +89,24 @@ impl Viewport {
         self.y = place(self.y, self.page_height * self.zoom, self.height);
     }
 
+    /// How far a view of the page with the room around it is scrolled, and how
+    /// large that is. Along a side where everything fits it is the view's own.
+    pub fn scrolled(&self) -> ((f32, f32), (f32, f32)) {
+        let along = |start: f32, page: f32, view: f32| {
+            let whole = page + 2.0 * EDGE;
+            if whole <= view { (0.0, view) } else { (start - EDGE, whole) }
+        };
+        let (x, width) = along(self.x, SLIDE_WIDTH * self.zoom, self.width);
+        let (y, height) = along(self.y, self.page_height * self.zoom, self.height);
+        ((x, y), (width, height))
+    }
+
+    /// The other way round: moves the page to where it was scrolled.
+    pub fn scroll_to(&mut self, x: f32, y: f32) {
+        (self.x, self.y) = (x + EDGE, y + EDGE);
+        self.keep_in_view();
+    }
+
     /// The point of the page, in slide points, at a position in the view.
     pub fn to_page(&self, x: f32, y: f32) -> (f32, f32) {
         ((x - self.x) / self.zoom, (y - self.y) / self.zoom)
@@ -142,6 +160,23 @@ mod tests {
         assert_eq!(view.zoom, MOST);
         view.zoom_to(0.0);
         assert_eq!(view.zoom, LEAST);
+    }
+
+    #[test]
+    fn scrolling_reaches_every_edge_of_a_large_slide() {
+        let mut view = view(1000.0, 700.0);
+        assert_eq!(view.scrolled(), ((0.0, 0.0), (1000.0, 700.0)));
+        view.zoom_to(2.0);
+        let ((x, y), (width, height)) = view.scrolled();
+        assert_eq!((width, height), (1920.0 + 2.0 * EDGE, 1080.0 + 2.0 * EDGE));
+        assert!(x < 0.0 && y < 0.0);
+        let before = view;
+        view.scroll_to(x, y);
+        assert_eq!(view, before);
+        view.scroll_to(1000.0 - width, 700.0 - height);
+        assert_eq!((view.x, view.y), (1000.0 - 1920.0 - EDGE, 700.0 - 1080.0 - EDGE));
+        view.scroll_to(0.0, 0.0);
+        assert_eq!((view.x, view.y), (EDGE, EDGE));
     }
 
     #[test]

@@ -3,9 +3,10 @@
 //! for what the congregation is seeing. Slides bring their own colours.
 
 use super::scale::scale;
+use crate::fonts;
 use gpui_kit::{
     App, Global, TextSystem, WindowAppearance,
-    component::{Theme, ThemeConfig, ThemeMode},
+    component::{Theme, ThemeConfig, ThemeMode, scroll::ScrollbarMode},
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -164,18 +165,9 @@ static WINDOW_FONTS: [&[u8]; 3] = [
     include_bytes!("../../assets/fonts/selawkb.ttf"),
 ];
 
-/// For slides, so a schedule looks the same on every computer. Liberation
-/// Sans has the measurements of Arial.
-static SLIDE_FONTS: [&[u8]; 4] = [
-    include_bytes!("../../assets/fonts/LiberationSans-Regular.ttf"),
-    include_bytes!("../../assets/fonts/LiberationSans-Bold.ttf"),
-    include_bytes!("../../assets/fonts/LiberationSans-Italic.ttf"),
-    include_bytes!("../../assets/fonts/LiberationSans-BoldItalic.ttf"),
-];
-
 fn add_fonts(system: &TextSystem) -> anyhow::Result<()> {
     let window = WINDOW_FONTS.iter().filter(|_| !cfg!(windows));
-    system.add_fonts(SLIDE_FONTS.iter().chain(window).map(|font| (*font).into()).collect())
+    system.add_fonts(fonts::SLIDE_FONTS.iter().chain(window).map(|font| (*font).into()).collect())
 }
 
 /// Makes the fonts available. Must run before [`apply`].
@@ -193,6 +185,8 @@ pub fn apply(appearance: Appearance, system: WindowAppearance, cx: &mut App) {
     let theme = Theme::global_mut(cx);
     theme.light_theme = controls(&LIGHT, ThemeMode::Light);
     theme.dark_theme = controls(&DARK, ThemeMode::Dark);
+    // As in all other places that scroll.
+    theme.scrollbar_mode = ScrollbarMode::Always;
     Theme::change(mode, None, cx);
     cx.refresh_windows();
 }
@@ -203,12 +197,13 @@ mod tests {
     use gpui_kit::{FontStyle, FontWeight, font, platform};
 
     #[test]
-    fn slides_have_liberation_sans_on_every_computer() {
+    fn slides_have_the_same_fonts_on_every_computer() {
         // Without a screen, only Linux has real fonts.
         let app = if cfg!(windows) { platform::application() } else { platform::headless() };
         let system = app.text_system();
         add_fonts(&system).unwrap();
         assert!(system.all_font_names().iter().any(|name| name == "Liberation Sans"));
+        assert!(system.all_font_names().iter().any(|name| name == "Inter"));
         let mut styles = Vec::new();
         for weight in [FontWeight::NORMAL, FontWeight::BOLD] {
             for style in [FontStyle::Normal, FontStyle::Italic] {

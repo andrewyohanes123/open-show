@@ -6,7 +6,8 @@ use gpui_kit::{component::TitleBar, prelude::*, *};
 use openshow::{
     app::AppState,
     db::{Database, data_dir},
-    instance,
+    fonts, instance,
+    media::proxy,
     text::editor,
     ui::{commands, palette, scale, screens, shell::Shell},
 };
@@ -32,6 +33,8 @@ fn main() -> Result<()> {
         gpui_kit::init(cx);
         editor::init(cx);
         palette::init(cx);
+        let fonts_folder = data_dir().ok().map(|dir| dir.join("fonts"));
+        fonts::load(fonts_folder.clone(), cx.text_system());
         // Damaged settings fall back to the defaults here, too.
         let appearance = db.setting("appearance").ok().flatten().unwrap_or_default();
         commands::init(db.setting("shortcuts").ok().flatten().unwrap_or_default(), cx);
@@ -46,11 +49,14 @@ fn main() -> Result<()> {
             eprintln!("the moving backgrounds are not available: {error:#}");
         }
         state.places.received = data_dir().ok().map(|dir| dir.join("received"));
+        state.places.fonts = fonts_folder;
         // Without this a second window opens instead.
         let files = data_dir().and_then(|dir| instance::listen(&dir)).unwrap_or_else(|error| {
             eprintln!("files open in a window of their own: {error:#}");
             None
         });
+        let copies = data_dir().ok().map(|dir| dir.join("proxies"));
+        proxy::init(copies, state.prefs.screen, cx);
         let chosen = state.prefs.window;
         let state = cx.new(|_| state);
         let screens = screens::screens(cx);

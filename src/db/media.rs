@@ -1,7 +1,7 @@
 //! Media and presentation storage, and the song usage report.
 
 use super::Database;
-use crate::{app::Item, media::{Media, MediaKind}};
+use crate::{app::Item, media::{Media, MediaKind, adjust::Adjust}};
 use anyhow::Result;
 use rusqlite::params;
 
@@ -33,7 +33,7 @@ impl Database {
 
     pub fn media(&self) -> Result<Vec<MediaEntry>> {
         let mut statement = self.conn.prepare_cached(
-            "SELECT id, title, kind, path, poster, trim_start_ms, trim_end_ms
+            "SELECT id, title, kind, path, poster, trim_start_ms, trim_end_ms, adjust
              FROM media ORDER BY title COLLATE NOCASE",
         )?;
         let rows = statement.query_map([], |row| {
@@ -51,6 +51,10 @@ impl Database {
                     poster: row.get::<_, Option<String>>(4)?.map(Into::into),
                     trim_start_ms: row.get::<_, i64>(5)?.max(0) as u64,
                     trim_end_ms: row.get::<_, Option<i64>>(6)?.map(|end| end.max(0) as u64),
+                    adjust: row
+                        .get::<_, Option<String>>(7)?
+                        .and_then(|adjust| serde_json::from_str(&adjust).ok())
+                        .unwrap_or_default(),
                 },
             })
         })?;
@@ -66,6 +70,12 @@ impl Database {
             "UPDATE media SET trim_start_ms=?2, trim_end_ms=?3 WHERE id=?1",
             params![id, start_ms as i64, end_ms.map(|end| end as i64)],
         )?;
+        Ok(())
+    }
+
+    pub fn adjust_media(&self, id: i64, adjust: Adjust) -> Result<()> {
+        let adjust = (!adjust.is_plain()).then(|| serde_json::to_string(&adjust)).transpose()?;
+        self.conn.execute("UPDATE media SET adjust=?2 WHERE id=?1", params![id, adjust])?;
         Ok(())
     }
 
@@ -143,6 +153,12 @@ mod tests {
         assert_eq!((entries.len(), entries[0].title.as_str()), (1, "Renamed"));
         assert_eq!(entries[0].media.trim_end_ms, Some(4000));
         assert!(db.trim_media(id, 5000, Some(4000)).is_err());
+        let adjust = Adjust { brightness: 10, contrast: -20, color: 30, warmth: -40 };
+        db.adjust_media(id, adjust).unwrap();
+        assert_eq!(db.add_media("Again", &clip).unwrap(), id);
+        assert_eq!(db.media().unwrap()[0].media.adjust, adjust);
+        db.adjust_media(id, Adjust::default()).unwrap();
+        assert!(db.media().unwrap()[0].media.adjust.is_plain());
     }
 
     #[test]

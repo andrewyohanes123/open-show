@@ -5,7 +5,7 @@ mod place;
 mod preferences;
 pub mod schedule_file;
 
-pub use preferences::{Preferences, Recent, WindowSize};
+pub use preferences::{Preferences, Recent, SlideView, WindowSize};
 
 use crate::{
     backgrounds::CLIPS,
@@ -15,21 +15,23 @@ use crate::{
         songs::{Section, Song},
     },
     media::{
-        Media,
+        Media, MediaKind,
+        adjust::Adjust,
         player::Player,
+        proxy::{self, Wanted},
         tone::{self, Brightness, Tone},
     },
-    object::{Content, Object},
+    object::Content,
     slide::{Ratio, Slide, Theme, playing, playing_tone},
-    text::model::{Align, Document, SpanStyle},
+    text::model::{Align, Document},
 };
 use anyhow::{Context as _, Result};
-use gpui_kit::{App, AppContext as _, Context, Entity, Task};
+use gpui_kit::{App, AppContext as _, Context, Entity, EntityId, Task};
 use place::Place;
 use schedule_file::Places;
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap, HashSet},
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
@@ -191,45 +193,21 @@ impl Item {
         if old.as_ref() == Some(&self.theme.family) {
             return;
         }
-        for style in self.styles_mut().filter(|style| style.family == old) {
-            style.family = None;
+        for document in self.slides.iter_mut().flat_map(Slide::documents_mut) {
+            document.restyle(|style| {
+                if style.family == old {
+                    style.family = None;
+                }
+            });
         }
     }
 
-    /// The looks of all words, those in text boxes included.
-    fn styles_mut(&mut self) -> impl Iterator<Item = &mut SpanStyle> {
-        self.slides
-            .iter_mut()
-            .flat_map(|slide| {
-                let boxes = slide.objects.iter_mut().filter_map(|object| {
-                    match &mut object.content {
-                        Content::Text { document, .. } => Some(document),
-                        _ => None,
-                    }
-                });
-                boxes.chain([&mut slide.document])
-            })
-            .flat_map(|document| &mut document.paragraphs)
-            .flat_map(|paragraph| &mut paragraph.spans)
-            .map(|span| &mut span.style)
-    }
-
-    /// Whether some words have a colour of their own, which no theme changes.
     pub fn has_own_colors(&self) -> bool {
-        let mut documents = self.slides.iter().flat_map(|slide| {
-            slide.objects.iter().filter_map(Object::document).chain([&slide.document])
-        });
-        documents.any(|document| {
-            let mut spans = document.paragraphs.iter().flat_map(|paragraph| &paragraph.spans);
-            spans.any(|span| span.style.color.is_some())
-        })
+        self.slides.iter().any(Slide::has_own_colors)
     }
 
-    /// Lets all words have the colour of the theme.
     pub fn use_theme_colors(&mut self) {
-        for style in self.styles_mut() {
-            style.color = None;
-        }
+        self.slides.iter_mut().for_each(Slide::use_theme_colors);
     }
 
     /// Pictures and imported slides bring a look that no theme replaces.
@@ -439,6 +417,9 @@ pub struct AppState {
     pub ratio: Ratio,
     pub logo: Option<PathBuf>,
     pub places: Places,
+    /// Pixels of every open window the audience sees.
+    outputs: HashMap<EntityId, (u32, u32)>,
+    settling: Option<Task<()>>,
     clock: Option<Clock>,
     airing: Airing,
 }
@@ -468,6 +449,21 @@ impl AppState {
         }
         let levels: Vec<Brightness> = audience.map(|setup| setup.brightness).collect();
         tone::forget_except(&levels, cx);
+        // An adjustment that is changed does not start a video again, unless
+        // it plays a copy that has the last one in it.
+        for (media, looping, _) in &wanted {
+            if self.player(media, *looping, cx).is_some() {
+                continue;
+            }
+            let other = self.players.iter().find(|player| {
+                let player = player.read(cx);
+                let free = !wanted.iter().any(|it| it.0 == player.media && it.1 == player.looping);
+                free && !player.baked && player.looping == *looping && player.media.plays_like(media)
+            });
+            if let Some(player) = other {
+                player.update(cx, |player, _| player.media.adjust = media.adjust);
+            }
+        }
         self.players.retain(|player| {
             let player = player.read(cx);
             wanted.iter().any(|(media, looping, _)| {
@@ -481,11 +477,13 @@ impl AppState {
                 let player = cx.new(|cx| Player::new(media, looping, tones, cx));
                 // Shows a later playback error and the pause state.
                 let mut shown = (false, false);
-                cx.observe(&player, move |_, player, cx| {
+                cx.observe(&player, move |this, player, cx| {
                     let player = player.read(cx);
                     let next = (player.error.is_some(), player.paused());
                     if next != shown {
                         shown = next;
+                        // Copies are made while nothing plays.
+                        this.prepare_copies(cx);
                         cx.notify();
                     }
                 })
@@ -493,6 +491,7 @@ impl AppState {
                 self.players.push(player);
             }
         }
+        self.prepare_copies(cx);
 
         let counting = self.live.as_ref().and_then(|cue| {
             Some(((cue.item.title.clone(), cue.slide), cue.current()?.countdown?))
@@ -520,6 +519,91 @@ impl AppState {
                 Clock { slide, ends, _tick: tick }
             });
         }
+    }
+
+    /// Has copies made of everything that is adjusted. What is on the screen
+    /// comes first, but nothing may disturb a video playing there.
+    fn prepare_copies(&self, cx: &mut Context<Self>) {
+        let mut wanted = Vec::new();
+        let mut shown = HashSet::new();
+        self.adjusted(|media| {
+            shown.extend(media.still().map(|still| (still, media.adjust)));
+            wanted.extend(Wanted::of(media).filter(|it| !wanted.contains(it)));
+        });
+        let video = self.players.iter().any(|player| {
+            let player = player.read(cx);
+            player.media.kind == MediaKind::Video && !player.paused()
+        });
+        let hold = video && !self.outputs.is_empty();
+        tone::forget_adjusted(&shown, cx);
+        proxy::want(wanted, hold, cx);
+    }
+
+    /// Visits every picture and video that is adjusted, live ones first.
+    fn adjusted(&self, mut visit: impl FnMut(&Media)) {
+        let mut visit = |media: &Media| {
+            if !media.adjust.is_plain() {
+                visit(media);
+            }
+        };
+        let cues = self.live.iter().chain(&self.preview).map(|cue| &cue.item);
+        for item in cues.chain(&self.schedule) {
+            item.theme.media.iter().for_each(&mut visit);
+            for slide in &item.slides {
+                slide.media.iter().for_each(&mut visit);
+                for object in &slide.objects {
+                    if let Content::Picture { path, adjust } = &object.content {
+                        let media = Media::new(path.clone(), MediaKind::Image);
+                        visit(&Media { adjust: *adjust, ..media });
+                    }
+                }
+            }
+        }
+        self.themes.iter().filter_map(|theme| theme.media.as_ref()).for_each(visit);
+    }
+
+    /// Takes note of how large an audience's window is, or that it is gone.
+    pub fn set_output(
+        &mut self,
+        window: EntityId,
+        size: Option<(u32, u32)>,
+        cx: &mut Context<Self>,
+    ) {
+        match size {
+            Some(size) => drop(self.outputs.insert(window, size)),
+            None => drop(self.outputs.remove(&window)),
+        }
+        self.prepare_copies(cx);
+        // It may change a few times until the window fills the screen.
+        self.settling = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_secs(2)).await;
+            let _ = this.update(cx, |this, cx| this.follow_size(cx));
+        }));
+    }
+
+    fn follow_size(&mut self, cx: &mut Context<Self>) {
+        let sizes = self.outputs.values().copied();
+        let largest = sizes.reduce(|a, b| (a.0.max(b.0), a.1.max(b.1)));
+        // Remembered, so copies can be made before the output is turned on.
+        if let Some(largest) = largest.filter(|largest| self.prefs.screen != Some(*largest)) {
+            if let Err(error) = self.remember(|prefs| prefs.screen = Some(largest)) {
+                eprintln!("the size of the screen is not remembered: {error:#}");
+            }
+            proxy::set_screen(largest, cx);
+        }
+    }
+
+    /// Adjusts a picture or video wherever the schedule shows it for itself.
+    pub fn adjust_media(&mut self, path: &Path, adjust: Adjust) {
+        let shows = |item: &Item| {
+            item.kind == Kind::Media
+                && item.slides.iter().flat_map(|slide| &slide.media).any(|media| media.path == path)
+        };
+        let entries: Vec<usize> = (0..self.schedule.len()).filter(|i| shows(&self.schedule[*i])).collect();
+        self.restyle("Adjust", &entries, |item| {
+            let media = item.slides.iter_mut().filter_map(|slide| slide.media.as_mut());
+            media.filter(|media| media.path == path).for_each(|media| media.adjust = adjust);
+        });
     }
 
     fn watch_song(&mut self, cx: &mut Context<Self>) {
@@ -837,6 +921,8 @@ impl AppState {
             ratio: Ratio::default(),
             logo: None,
             places: Places::default(),
+            outputs: HashMap::new(),
+            settling: None,
             clock: None,
             airing: Airing::default(),
         }
@@ -1077,9 +1163,9 @@ mod tests {
     use crate::{
         import::ImportedVerse,
         media::MediaKind,
-        object::Frame,
+        object::{Frame, Object},
         slide::Border,
-        text::model::{Span, Vertical},
+        text::model::{Span, SpanStyle, Vertical},
     };
 
     fn song() -> Song {
@@ -1429,8 +1515,7 @@ mod tests {
     fn words_in_the_font_of_the_theme_follow_it() {
         let words = |family: Option<&str>| {
             let mut document = Document::from_plain("words");
-            let style = SpanStyle { family: family.map(Into::into), ..SpanStyle::default() };
-            document.paragraphs[0].spans = vec![Span { len: 5, style }];
+            document.restyle(|style| style.family = family.map(Into::into));
             document
         };
         let theme = |family: &str| Theme { family: family.into(), ..Theme::default() };
@@ -1502,6 +1587,36 @@ mod tests {
         state.theme = 3;
         assert_eq!(state.use_theme_for_all(), 1);
         assert_eq!(state.live.as_ref().unwrap().item.theme.name, "Dusk");
+    }
+
+    #[test]
+    fn a_picture_is_adjusted_wherever_the_schedule_shows_it_for_itself() {
+        let [one, two] = ["/tmp/one.png", "/tmp/two.png"]
+            .map(|path| Media::new(path.into(), MediaKind::Image));
+        // Older versions read what was never adjusted as before.
+        assert!(!serde_json::to_string(&one).unwrap().contains("adjust"));
+        let theme = Theme { media: Some(one.clone()), ..Theme::default() };
+        let mut state = state();
+        state.add(Item::from_song(&song(), &theme));
+        state.add(Item::from_media("One".into(), Kind::Media, vec![one.clone()]));
+        state.add(Item::from_media("Two".into(), Kind::Media, vec![two]));
+        state.select(1);
+        let before = state.schedule.clone();
+
+        let adjust = Adjust { contrast: 30, ..Adjust::default() };
+        state.adjust_media(&one.path, adjust);
+        let of = |item: &Item| item.slides[0].media.as_ref().map(|media| media.adjust);
+        assert_eq!(of(&state.schedule[1]), Some(adjust));
+        assert_eq!(of(&state.live.as_ref().unwrap().item), Some(adjust));
+        // The background of a theme has an adjustment of its own.
+        assert_eq!((&state.schedule[0], &state.schedule[2]), (&before[0], &before[2]));
+        let mut adjusted = 0;
+        state.adjusted(|media| adjusted += usize::from(media.adjust == adjust));
+        assert_eq!(adjusted, 2, "live and in the schedule");
+
+        state.undo_looks();
+        assert_eq!(state.schedule, before);
+        assert_eq!(of(&state.live.as_ref().unwrap().item), Some(Adjust::default()));
     }
 
     #[test]
@@ -1620,8 +1735,7 @@ mod tests {
             let media = item.theme.media.as_mut().unwrap();
             media.path = away("doves-blue.webm");
             media.poster = Some(away("doves-blue.jpg"));
-            let picture =
-                |name| Object::new(Frame::default(), Content::Picture { path: away(name) });
+            let picture = |name| Object::picture(Frame::default(), away(name));
             item.slides[0].objects = vec![picture("logo.png"), picture("gone.png")];
             let path = service.join("a.openshow");
             schedule_file::save(&path, vec![item], &state.places).unwrap();
@@ -1629,7 +1743,7 @@ mod tests {
             assert_eq!(item.theme, clip);
             let expected = [service.join("logo.png"), away("gone.png")];
             for (object, path) in item.slides[0].objects.iter().zip(expected) {
-                assert_eq!(object.content, Content::Picture { path });
+                assert_eq!(object, &Object::picture(object.frame, path));
             }
         }
         // A library from there works, too.

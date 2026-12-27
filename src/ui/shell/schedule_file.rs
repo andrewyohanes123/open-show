@@ -2,7 +2,7 @@
 //! videos in them, so neither keeps the window waiting.
 
 use super::*;
-use crate::app::schedule_file;
+use crate::{app::schedule_file, fonts};
 
 /// What to do once nothing would be lost any more.
 #[derive(Clone)]
@@ -66,12 +66,22 @@ impl Shell {
             let saved = work.await;
             let _ = this.update(cx, |this, cx| {
                 this.saving.running = false;
-                let missing = this.report(saved, cx);
-                let done = missing.is_some();
-                if let Some(missing) = missing {
-                    let mut status = format!("Saved {}", path.display());
-                    if !missing.is_empty() {
-                        status += &format!(", but without {}: not found", listed(&missing));
+                let saved = this.report(saved, cx);
+                let done = saved.is_some();
+                if let Some(saved) = saved {
+                    let size = saved.bytes as f64 / 1e6;
+                    let mut status = format!("Saved {} ({size:.1} MB", path.display());
+                    status += &match saved.media {
+                        0 => ")".to_owned(),
+                        1 => " with 1 file inside)".to_owned(),
+                        count => format!(" with {count} files inside)"),
+                    };
+                    if !saved.missing.is_empty() {
+                        let names = listed(&saved.missing);
+                        status += &format!(", but without {names}: not found");
+                    }
+                    if !saved.fonts.is_empty() {
+                        status += &format!("  ·  Fonts not in the file: {}", listed(&saved.fonts));
                     }
                     this.status = Some(status.into());
                     this.used_schedule(path.clone(), cx);
@@ -181,6 +191,10 @@ impl Shell {
                     this.status = Some(status.into());
                     return;
                 }
+                if !opened.fonts.is_empty() {
+                    fonts::add(&opened.fonts, cx.text_system());
+                    cx.refresh_windows();
+                }
                 let added = this.state.update(cx, |state, _| state.take_schedule(opened.items));
                 this.change(cx, |_| {});
                 this.session += 1;
@@ -196,6 +210,10 @@ impl Shell {
                 }
                 if !opened.missing.is_empty() {
                     status += &format!("  ·  Not found: {}", listed(&opened.missing));
+                }
+                if !opened.unknown_fonts.is_empty() {
+                    let fonts = listed(&opened.unknown_fonts);
+                    status += &format!("  ·  Fonts not on this computer: {fonts}");
                 }
                 this.status = Some(status.into());
             });

@@ -1,6 +1,9 @@
 //! Chooses text and dimming that keep words readable on a picture.
 
-use super::Media;
+use super::{
+    Media,
+    adjust::{Adjust, Order},
+};
 use anyhow::{Context as _, Result};
 use image::{RgbImage, imageops::FilterType};
 use std::path::Path;
@@ -34,12 +37,14 @@ impl Look {
     /// Reads the picture that stands for the media. Slow for large photos.
     pub fn of(media: &Media) -> Result<Self> {
         let still = media.still().context("there is no picture to look at")?;
-        Self::of_file(&still)
+        Self::of_file(&still, media.adjust)
     }
 
-    fn of_file(path: &Path) -> Result<Self> {
+    fn of_file(path: &Path, adjust: Adjust) -> Result<Self> {
         let picture = image::ImageReader::open(path)?.with_guessed_format()?.decode()?;
-        Ok(Self::on(&picture.resize_exact(64, 36, FilterType::Triangle).to_rgb8()))
+        let mut small = picture.resize_exact(64, 36, FilterType::Triangle).to_rgba8();
+        adjust.apply(&mut small, Order::Rgba, |value| value);
+        Ok(Self::on(&image::DynamicImage::from(small).to_rgb8()))
     }
 
     /// Words fill the middle of a slide, so its edges do not count.

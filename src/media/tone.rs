@@ -2,11 +2,15 @@
 //! glaring walls of lamps. GPUI cannot do that to a picture it paints, so the
 //! pixels themselves are changed.
 
+use super::{
+    adjust::{Adjust, Order},
+    proxy,
+};
 use gpui_kit::{App, Asset, Global, ImgResourceLoader, RenderImage, Resource, Window};
 use image::{Frame, RgbaImage};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     hash::{Hash, Hasher},
     path::{Path, PathBuf},
     sync::Arc,
@@ -76,14 +80,16 @@ pub fn luminance(color: u32) -> f32 {
     0.3 * channel(16) + 0.59 * channel(8) + 0.11 * channel(0)
 }
 
-/// What has to be done to the pixels of a picture. The veil of a theme is part
-/// of it, as the picture has to be brighter after that and not before.
+/// What has to be done to the pixels of a picture: first the adjustment that
+/// was chosen for it, then what the screen needs. The veil of a theme is part
+/// of that, as the picture has to be brighter after it and not before.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Tone {
     brightness: Brightness,
     /// In percent, white or else black.
     veil: u8,
     white: bool,
+    adjust: Adjust,
 }
 
 impl Tone {
@@ -91,7 +97,18 @@ impl Tone {
         if brightness.0 <= 100 {
             return Self::default();
         }
-        Self { brightness, veil: (veil.clamp(0.0, 1.0) * 100.0).round() as u8, white }
+        let veil = (veil.clamp(0.0, 1.0) * 100.0).round() as u8;
+        Self { brightness, veil, white, ..Self::default() }
+    }
+
+    /// The same for a picture that is adjusted.
+    pub fn with(self, adjust: Adjust) -> Self {
+        Self { adjust, ..self }
+    }
+
+    /// Whether the veil of the theme is in the picture already.
+    pub fn has_veil(self) -> bool {
+        self.brightness.0 > 100
     }
 
     /// Whether the picture can be painted as it is.
@@ -105,16 +122,9 @@ impl Tone {
             return;
         }
         let (veil, over) = (f32::from(self.veil) / 100.0, f32::from(u8::from(self.white)));
-        let table: [u8; 256] = std::array::from_fn(|value| {
-            let value = value as f32 / 255.0;
-            let veiled = value + (over - value) * veil;
-            (self.brightness.lift(veiled) * 255.0).round() as u8
+        self.adjust.apply(pixels, Order::Bgra, |value| {
+            self.brightness.lift(value + (over - value) * veil)
         });
-        for pixel in pixels.as_chunks_mut::<4>().0 {
-            for channel in &mut pixel[..3] {
-                *channel = table[usize::from(*channel)];
-            }
-        }
     }
 
     fn of_picture(self, picture: &RenderImage) -> Option<RenderImage> {
@@ -164,6 +174,24 @@ impl Global for Kept {}
 
 /// The picture at `path`, once it is loaded.
 pub fn load(path: &Path, tone: Tone, window: &mut Window, cx: &mut App) -> Option<Arc<RenderImage>> {
+    let Some(copy) = proxy::find(path, false, tone.adjust, cx) else {
+        return load_file(path, tone, window, cx);
+    };
+    let loaded = window.use_asset::<ImgResourceLoader>(&Resource::Path(copy.clone().into()), cx);
+    match loaded {
+        Some(Ok(_)) => load_file(&copy, tone.with(Adjust::default()), window, cx),
+        // The original was shown so far, and goes on until the copy is loaded.
+        None if !cx.default_global::<Kept>().0.contains_key(&(path.to_owned(), tone)) => None,
+        _ => load_file(path, tone, window, cx),
+    }
+}
+
+fn load_file(
+    path: &Path,
+    tone: Tone,
+    window: &mut Window,
+    cx: &mut App,
+) -> Option<Arc<RenderImage>> {
     let plain = window.use_asset::<ImgResourceLoader>(&Resource::Path(path.into()), cx)?.ok()?;
     if tone.is_plain() {
         return Some(plain);
@@ -177,9 +205,20 @@ pub fn load(path: &Path, tone: Tone, window: &mut Window, cx: &mut App) -> Optio
 
 /// Lets go of pictures in a brightness that no screen has any more.
 pub fn forget_except(used: &[Brightness], cx: &mut App) {
+    // Previews are never brighter, but may show something adjusted.
+    forget(|_, tone| tone.has_veil() && !used.contains(&tone.brightness), cx);
+}
+
+/// Lets go of pictures that are not adjusted in one of these ways any more.
+pub fn forget_adjusted(used: &HashSet<(PathBuf, Adjust)>, cx: &mut App) {
+    let known = |path: &PathBuf, adjust| used.contains(&(path.clone(), adjust));
+    forget(|path, tone| !tone.adjust.is_plain() && !known(path, tone.adjust), cx);
+}
+
+fn forget(gone: impl Fn(&PathBuf, Tone) -> bool, cx: &mut App) {
     let kept = &mut cx.default_global::<Kept>().0;
     let gone: Vec<Source> =
-        kept.extract_if(|(_, tone), _| !used.contains(&tone.brightness)).map(|it| it.1).collect();
+        kept.extract_if(|(path, tone), _| gone(path, *tone)).map(|it| it.1).collect();
     for source in gone {
         cx.remove_asset::<Toned>(&source);
     }
@@ -252,5 +291,19 @@ mod tests {
         // Without more light the veil is painted over the picture instead.
         assert!(Tone::new(bright(100), 0.5, false).is_plain());
         assert!(Tone::new(bright(50), 0.5, false).is_plain());
+    }
+
+    #[test]
+    fn an_adjustment_comes_before_the_light_of_the_screen() {
+        let adjust = Adjust { brightness: 40, contrast: 20, color: 0, warmth: 30 };
+        let before = [0x30, 0x70, 0xb0, 0xff];
+        let (mut one, mut two) = (before, before);
+        Tone::new(bright(200), 0.3, false).with(adjust).apply(&mut one);
+        Tone::default().with(adjust).apply(&mut two);
+        assert_ne!(two, before);
+        Tone::new(bright(200), 0.3, false).apply(&mut two);
+        // In two steps it is rounded twice.
+        assert!(one.iter().zip(two).all(|(one, two)| one.abs_diff(two) <= 2), "{one:?} {two:?}");
+        assert!(!Tone::default().with(adjust).has_veil());
     }
 }

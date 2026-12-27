@@ -2,13 +2,14 @@
 
 use crate::media::{
     Media, MediaKind,
+    adjust::Adjust,
     look::Look,
     tone::{self, Brightness, Tone, luminance},
 };
 use crate::motion::Motion;
 use crate::object::{Content, Frame, Object};
 use crate::text::{
-    model::{Document, Paragraph, Position, Vertical},
+    model::{BOLD, Document, Paragraph, Position, REGULAR, SEMIBOLD, Vertical},
     paint::{Placement, SLIDE_WIDTH, TextArea, TextDefaults, layout_text, paint_layout},
 };
 use gpui_kit::{prelude::*, *};
@@ -101,6 +102,9 @@ pub struct Theme {
     pub size: f32,
     pub color: u32,
     pub bold: bool,
+    /// More exact than `bold`, which versions up to 0.5 go by.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub weight: Option<u16>,
     pub shadow: bool,
     pub margin: f32,
     /// Picture or looping video behind the text.
@@ -127,8 +131,20 @@ impl Theme {
             family: self.family.clone().into(),
             size: self.size,
             color: self.color,
-            bold: self.bold,
+            weight: self.text_weight(),
         }
+    }
+
+    pub fn text_weight(&self) -> u16 {
+        self.weight.unwrap_or(if self.bold { BOLD } else { REGULAR })
+    }
+
+    pub fn set_weight(&mut self, weight: u16) {
+        (self.bold, self.weight) = (weight >= SEMIBOLD, Some(weight));
+    }
+
+    pub fn set_bold(&mut self, on: bool) {
+        (self.bold, self.weight) = (on, None);
     }
 
     /// The other end of the scale from the text, unless one was chosen.
@@ -159,6 +175,7 @@ impl Theme {
             size: other.size,
             color: if colors { other.color } else { self.color },
             bold: other.bold,
+            weight: other.weight,
             shadow: other.shadow,
             margin: other.margin,
             outline: border(self.outline, other.outline),
@@ -182,7 +199,8 @@ impl Theme {
 
     /// What a screen of this brightness does to the picture behind the text.
     fn tone(&self, brightness: Brightness) -> Tone {
-        Tone::new(brightness, self.dim, luminance(self.color) <= 0.5)
+        let adjust = self.media.as_ref().map(|media| media.adjust).unwrap_or_default();
+        Tone::new(brightness, self.dim, luminance(self.color) <= 0.5).with(adjust)
     }
 
     pub fn presets() -> Vec<Theme> {
@@ -193,6 +211,7 @@ impl Theme {
             size: 46.0,
             color,
             bold,
+            weight: None,
             shadow,
             margin: 64.0,
             media: None,
@@ -256,6 +275,31 @@ pub enum Element {
 }
 
 impl Slide {
+    /// All texts, those in text boxes included.
+    pub fn documents(&self) -> impl Iterator<Item = &Document> {
+        self.objects.iter().filter_map(Object::document).chain([&self.document])
+    }
+
+    pub fn documents_mut(&mut self) -> impl Iterator<Item = &mut Document> {
+        let boxes = self.objects.iter_mut().filter_map(|object| match &mut object.content {
+            Content::Text { document, .. } => Some(document),
+            _ => None,
+        });
+        boxes.chain([&mut self.document])
+    }
+
+    /// Whether some words have a colour of their own, which no theme changes.
+    pub fn has_own_colors(&self) -> bool {
+        self.documents().any(Document::has_own_colors)
+    }
+
+    /// Lets all words have the colour of the theme.
+    pub fn use_theme_colors(&mut self) {
+        for document in self.documents_mut() {
+            document.restyle(|style| style.color = None);
+        }
+    }
+
     /// Everything on the slide, from back to front.
     pub fn elements(&self) -> impl DoubleEndedIterator<Item = Element> + use<> {
         let (behind, count) = (self.behind.min(self.objects.len()), self.objects.len());
@@ -466,7 +510,7 @@ pub fn playing(slide: Option<&Slide>, theme: &Theme) -> Option<(Media, bool)> {
 /// What a screen of this brightness does to the moving part of a slide.
 pub fn playing_tone(slide: Option<&Slide>, theme: &Theme, brightness: Brightness) -> Tone {
     match slide.and_then(|slide| slide.media.as_ref()) {
-        Some(_) => Tone::new(brightness, 0.0, false),
+        Some(media) => Tone::new(brightness, 0.0, false).with(media.adjust),
         None => theme.tone(brightness),
     }
 }
@@ -536,12 +580,12 @@ pub fn slide_at(
     // Backgrounds may be cropped; a picture shown for itself may not.
     let contain = own.is_some();
     let tone = playing_tone(slide.as_ref(), &theme, brightness);
-    let veiled = !contain && theme.dim > 0.0 && tone.is_plain();
+    let veiled = !contain && theme.dim > 0.0 && !tone.has_veil();
     let covered = contain || theme.media.is_some();
     let media = own.or_else(|| theme.media.clone());
-    let pictures: Vec<Option<PathBuf>> = slide.iter().flat_map(|slide| &slide.objects)
+    let pictures: Vec<Option<(PathBuf, Adjust)>> = slide.iter().flat_map(|slide| &slide.objects)
         .map(|object| match &object.content {
-            Content::Picture { path } => Some(path.clone()),
+            Content::Picture { path, adjust } => Some((path.clone(), *adjust)),
             _ => None,
         })
         .collect();
@@ -551,8 +595,11 @@ pub fn slide_at(
             let still = |media: &Media| media.still();
             let background = video
                 .or_else(|| tone::load(&media.as_ref().and_then(still)?, tone, window, cx));
+            let mut load = |(path, adjust): &(PathBuf, Adjust)| {
+                tone::load(path, bare.with(*adjust), window, cx)
+            };
             let pictures: Vec<_> =
-                pictures.iter().map(|path| tone::load(path.as_ref()?, bare, window, cx)).collect();
+                pictures.iter().map(|picture| load(picture.as_ref()?)).collect();
             (background, pictures)
         },
         move |bounds, (picture, pictures), window, cx| {
@@ -631,7 +678,7 @@ pub fn slide_at(
                 }
                 if !slide.caption.is_empty() {
                     let (size, room) = ratio.caption();
-                    let defaults = TextDefaults { size, bold: false, ..defaults };
+                    let defaults = TextDefaults { size, weight: defaults.weight.min(REGULAR), ..defaults };
                     let caption = Document::from_plain(&slide.caption);
                     let border = if contain { 0.0 } else { theme.border.width };
                     let x = theme.margin.max(border);

@@ -5,7 +5,10 @@ use crate::{
     object::{Handle, snap},
     slide::{Moment, slide_at},
     text::{paint::layout_text, ruler},
+    ui::scroll,
 };
+use gpui_kit::component::scroll::ScrollbarHandle;
+use std::{cell::Cell, rc::Rc};
 
 /// Half the size of a handle, and how close to a border still grabs it.
 const HANDLE: f32 = 4.0;
@@ -24,6 +27,63 @@ pub(super) enum Drag {
         /// Whether the pointer went far enough to mean it.
         moved: bool,
     },
+}
+
+/// Connects the scrollbars with the view, which is not at hand when one of
+/// them is moved.
+#[derive(Clone, Default)]
+pub(super) struct Bars(Rc<Cell<Scrolled>>);
+
+#[derive(Clone, Copy, Default)]
+struct Scrolled {
+    bounds: Bounds<Pixels>,
+    offset: Point<Pixels>,
+    content: Size<Pixels>,
+    /// A bar was moved, and the view does not know yet.
+    moved: bool,
+}
+
+impl Bars {
+    fn show(&self, view: &Viewport, bounds: Bounds<Pixels>) {
+        let ((x, y), (width, height)) = view.scrolled();
+        let (offset, content) = (point(px(x), px(y)), size(px(width), px(height)));
+        self.0.set(Scrolled { bounds, offset, content, moved: false });
+    }
+
+    /// Where a bar was moved to since the last time.
+    pub(super) fn moved(&self) -> Option<Point<Pixels>> {
+        let state = self.0.get();
+        self.0.set(Scrolled { moved: false, ..state });
+        state.moved.then_some(state.offset)
+    }
+
+    /// Whether a bar is at this place, so nothing else takes the press.
+    fn cover(&self, position: Point<Pixels>) -> bool {
+        let Scrolled { bounds, content, .. } = self.0.get();
+        let from_corner = bounds.bottom_right() - position;
+        let width = px(scroll::ROOM);
+        bounds.contains(&position)
+            && ((content.height > bounds.size.height && from_corner.x <= width)
+                || (content.width > bounds.size.width && from_corner.y <= width))
+    }
+}
+
+impl ScrollbarHandle for Bars {
+    fn viewport_bounds(&self) -> Bounds<Pixels> {
+        self.0.get().bounds
+    }
+
+    fn offset(&self) -> Point<Pixels> {
+        self.0.get().offset
+    }
+
+    fn set_offset(&self, offset: Point<Pixels>) {
+        self.0.set(Scrolled { offset, moved: true, ..self.0.get() });
+    }
+
+    fn content_size(&self) -> Size<Pixels> {
+        self.0.get().content
+    }
 }
 
 /// What is under the pointer.
@@ -86,6 +146,9 @@ impl SongEditor {
     }
 
     fn pressed(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.bars.cover(event.position) {
+            return;
+        }
         let pan = event.button == MouseButton::Middle || self.panning;
         if pan {
             self.drag = Some(Drag::Pan { last: event.position });
@@ -496,6 +559,9 @@ impl SongEditor {
                     .children(writing.map(|(_, frame)| place(frame).child(self.editor.clone())))
                     .child(marks.absolute().size_full())
             });
+        self.bars.show(&view, self.bounds);
+        let slides = div().relative().flex().flex_col().flex_1().min_h_0().child(slides);
+        let slides = slides.child(scrollbars(&self.bars, ScrollbarAxis::Both));
         div().flex().flex_col().flex_1().min_h_0().child(ruler).child(slides)
     }
 }

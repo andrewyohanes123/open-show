@@ -1,19 +1,21 @@
 //! Controls for the selected theme, shown beside the list of themes.
 
 use super::{
-    font_picker::{FontEvent, Fonts, font_picker, fonts},
+    colors::{color_picker, to_rgb},
+    font_picker::{FontEvent, Fonts, font_picker, fonts, weight_picker},
     palette::palette,
     widgets::*,
 };
 use crate::{
     backgrounds::credit,
-    media::look::Look,
+    media::{Media, adjust::Adjust, look::Look},
     motion::Motion,
     slide::{Border, Theme},
+    text::model::SEMIBOLD,
 };
 use gpui_kit::{
     component::{
-        color_picker::{ColorPicker, ColorPickerEvent, ColorPickerState},
+        color_picker::{ColorPickerEvent, ColorPickerState},
         input::{Input, InputEvent, InputState},
     },
     prelude::*,
@@ -22,6 +24,9 @@ use gpui_kit::{
 
 /// The theme after a change made by the operator.
 pub struct ThemeChanged(pub Theme);
+
+/// Asks for the dialog that adjusts the picture behind the text.
+pub struct AdjustPicture(pub Media);
 
 pub struct ThemeEditor {
     theme: Theme,
@@ -33,12 +38,7 @@ pub struct ThemeEditor {
 }
 
 impl EventEmitter<ThemeChanged> for ThemeEditor {}
-
-fn to_rgb(color: Hsla) -> u32 {
-    let color = Rgba::from(color);
-    let channel = |value: f32| (value.clamp(0.0, 1.0) * 255.0).round() as u32;
-    channel(color.r) << 16 | channel(color.g) << 8 | channel(color.b)
-}
+impl EventEmitter<AdjustPicture> for ThemeEditor {}
 
 /// Text, top and bottom of the background, text border and slide border.
 fn colors_of(theme: &Theme) -> [u32; 5] {
@@ -105,6 +105,14 @@ impl ThemeEditor {
         cx.notify();
     }
 
+    pub fn adjust(&mut self, adjust: Adjust, cx: &mut Context<Self>) {
+        self.change(cx, |theme| {
+            if let Some(media) = &mut theme.media {
+                media.adjust = adjust;
+            }
+        });
+    }
+
     /// Shows the colours of the theme from this one on.
     fn show_colors(&self, from: usize, window: &mut Window, cx: &mut Context<Self>) {
         for (picker, value) in self.colors.iter().zip(colors_of(&self.theme)).skip(from) {
@@ -154,7 +162,9 @@ impl Render for ThemeEditor {
             button(id, None, label, false)
                 .on_click(cx.listener(move |this, _, _, cx| this.change(cx, change)))
         };
+        let this = cx.weak_entity();
         let theme = &self.theme;
+        let bold = theme.text_weight() >= SEMIBOLD;
         let still = theme.motion.is_none() && theme.media.is_none();
         div()
             .id("theme-editor")
@@ -163,11 +173,19 @@ impl Render for ThemeEditor {
             .flex_none()
             .px_3()
             .pb_3()
-            .overflow_y_scroll()
             .border_l_1()
             .border_color(rgb(palette().line))
             .child(line("Name").child(div().flex_1().child(Input::new(&self.name))))
-            .child(line("Font").child(font_picker(&self.font)))
+            .child(line("Font").child(font_picker(&self.font)).child(weight_picker(
+                &theme.family.clone().into(),
+                theme.text_weight(),
+                move |weight, _, cx| {
+                    let _ = this.update(cx, |this, cx| {
+                        this.change(cx, |theme| theme.set_weight(weight))
+                    });
+                },
+                |_, _| {},
+            )))
             .child(
                 line("Text size")
                     .child(step("size-less", "−", |t| t.size = (t.size - 2.0).max(16.0)))
@@ -182,9 +200,9 @@ impl Render for ThemeEditor {
             )
             .child(
                 line("Text")
-                    .child(ColorPicker::new(&self.colors[0]))
-                    .child(icon_button("theme-bold", "bold", "Bold", theme.bold).on_click(
-                        cx.listener(|this, _, _, cx| this.change(cx, |t| t.bold = !t.bold)),
+                    .child(color_picker(&self.colors[0]))
+                    .child(icon_button("theme-bold", "bold", "Bold", bold).on_click(
+                        cx.listener(move |this, _, _, cx| this.change(cx, |t| t.set_bold(!bold))),
                     ))
                     .child(button("theme-shadow", None, "Shadow", theme.shadow).on_click(
                         cx.listener(|this, _, _, cx| this.change(cx, |t| t.shadow = !t.shadow)),
@@ -199,7 +217,7 @@ impl Render for ThemeEditor {
                     .child(step("outline-more", "+", |t| {
                         t.outline.width = (t.outline.width + 1.0).min(10.0)
                     }))
-                    .child(ColorPicker::new(&self.colors[3])),
+                    .child(color_picker(&self.colors[3])),
             )
             .child(
                 line("Slide border")
@@ -210,11 +228,19 @@ impl Render for ThemeEditor {
                     .child(step("border-more", "+", |t| {
                         t.border.width = (t.border.width + 2.0).min(40.0)
                     }))
-                    .child(ColorPicker::new(&self.colors[4])),
+                    .child(color_picker(&self.colors[4])),
             )
             .children(theme.media.as_ref().map(|media| {
                 let name = media.path.file_name().unwrap_or_default().to_string_lossy();
-                line("Picture").child(div().flex_1().min_w_0().truncate().child(name.into_owned()))
+                let shown = media.clone();
+                let adjusted = !media.adjust.is_plain();
+                line("Picture")
+                    .child(div().flex_1().min_w_0().truncate().child(name.into_owned()))
+                    .child(button("adjust-picture", Some("sliders-horizontal"), "Adjust", adjusted)
+                        .tooltip(tip_of("Brightness, contrast and colour of the picture"))
+                        .on_click(cx.listener(move |_, _, _, cx| {
+                            cx.emit(AdjustPicture(shown.clone()))
+                        })))
             }))
             .children(theme.media.as_ref().map(|media| {
                 let media = media.clone();
@@ -234,8 +260,8 @@ impl Render for ThemeEditor {
             }))
             .child(
                 line("Background")
-                    .child(ColorPicker::new(&self.colors[1]))
-                    .child(ColorPicker::new(&self.colors[2])),
+                    .child(color_picker(&self.colors[1]))
+                    .child(color_picker(&self.colors[2])),
             )
             .child(
                 line("Movement")
@@ -255,5 +281,6 @@ impl Render for ThemeEditor {
                         ))
                     })),
             )
+            .scrolls_down()
     }
 }

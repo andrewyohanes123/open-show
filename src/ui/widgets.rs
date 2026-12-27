@@ -5,7 +5,7 @@ use super::{
     commands::{self, Command},
     palette::palette,
 };
-pub use super::scale::sized;
+pub use super::{scale::sized, scroll::{ScrollbarAxis, Scrolls, scrollbars}};
 use gpui_kit::{component::tooltip::Tooltip, prelude::*, *};
 
 /// Height of the title bar.

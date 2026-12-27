@@ -5,6 +5,8 @@ mod canvas;
 mod toolbar;
 
 use super::{
+    adjust_editor::{AdjustEditor, AdjustEvent},
+    colors::to_rgb,
     commands::{Command, Run, Scope},
     files,
     font_picker::{FontEvent, Fonts, fonts},
@@ -15,7 +17,7 @@ use super::{
 use crate::{
     db::songs::{Section, Song},
     import::song_file,
-    media::{self, MediaKind},
+    media::{self, Media, MediaKind},
     object::{Content, Frame, Object, Shape},
     slide::{Element, Ratio, Slide, Theme, slide_view, words_in},
     text::{
@@ -25,10 +27,11 @@ use crate::{
         ruler::Ruler,
     },
 };
-use canvas::Drag;
+use canvas::{Bars, Drag};
 use gpui_kit::{
     component::{
         TitleBar,
+        color_picker::{ColorPickerEvent, ColorPickerState},
         input::{Input, InputEvent, InputState, Textarea, TextareaState},
         slider::{SliderEvent, SliderState, ValueMapping},
     },
@@ -82,6 +85,10 @@ pub struct SongEditor {
     fields: [Entity<InputState>; 4],
     label: Entity<InputState>,
     font: Entity<Fonts>,
+    /// See [`Paint`].
+    pickers: [Entity<ColorPickerState>; 3],
+    /// The one that is open, and whether undo has a step for it already.
+    picking: Option<(Paint, bool)>,
     zoom: Entity<SliderState>,
     /// All lyrics as text, while the Words view is open.
     words: Option<Entity<TextareaState>>,
@@ -96,6 +103,10 @@ pub struct SongEditor {
     /// The space bar is held to move the slide around.
     panning: bool,
     copied: Option<Object>,
+    /// The dialog for the selected picture.
+    adjusting: Option<(Entity<AdjustEditor>, Subscription)>,
+    slide_scroll: ScrollHandle,
+    bars: Bars,
     undo: Vec<Snapshot>,
     redo: Vec<Snapshot>,
     status: Option<SharedString>,
@@ -103,6 +114,18 @@ pub struct SongEditor {
 }
 
 impl EventEmitter<SongEditorEvent> for SongEditor {}
+
+/// What a colour is chosen for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Paint {
+    Words,
+    Fill,
+    Outline,
+}
+
+impl Paint {
+    const ALL: [Self; 3] = [Self::Words, Self::Fill, Self::Outline];
+}
 
 /// Ends the name of a verse that goes on from the slide before.
 const CONTINUED: &str = " (cont.)";
@@ -151,6 +174,7 @@ impl SongEditor {
         ];
         let label = input(if deck { "Slide name" } else { "Section name" }, "");
         let font = fonts(&theme.family, window, cx);
+        let pickers = Paint::ALL.map(|_| cx.new(|cx| ColorPickerState::new(window, cx)));
         let zoom = cx.new(|_| {
             SliderState::new()
                 .max(MOST * 100.0)
@@ -158,7 +182,7 @@ impl SongEditor {
                 .mapping(ValueMapping::Logarithmic)
                 .default_value(100.0)
         });
-        let subscriptions = vec![
+        let mut subscriptions = vec![
             cx.subscribe_in(&editor, window, Self::text_event),
             cx.subscribe(&label, |this, label, event: &InputEvent, cx| {
                 if matches!(event, InputEvent::Change) {
@@ -190,6 +214,16 @@ impl SongEditor {
                 }
             }),
         ];
+        for (picker, paint) in pickers.iter().zip(Paint::ALL) {
+            subscriptions.push(cx.subscribe(picker, move |this, _, event, cx| {
+                if let ColorPickerEvent::Change(Some(color)) = event {
+                    this.pick(paint, to_rgb(*color), cx);
+                }
+            }));
+            subscriptions.push(cx.observe_in(picker, window, move |this, _, window, cx| {
+                this.picker_moved(paint, window, cx)
+            }));
+        }
         let mut this = Self {
             song,
             slides,
@@ -205,6 +239,8 @@ impl SongEditor {
             fields,
             label,
             font,
+            pickers,
+            picking: None,
             zoom,
             words: None,
             view: Viewport::default(),
@@ -215,6 +251,9 @@ impl SongEditor {
             guides: (None, None),
             panning: false,
             copied: None,
+            adjusting: None,
+            slide_scroll: ScrollHandle::new(),
+            bars: Bars::default(),
             undo: Vec::new(),
             redo: Vec::new(),
             status: None,
@@ -320,6 +359,7 @@ impl SongEditor {
     fn open_slide(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         self.drop_blank_box();
         self.current = index;
+        self.slide_scroll.scroll_to_item(index);
         self.selected = None;
         let slide = self.slide();
         // An imported slide is a picture, so its words are rarely wanted.
@@ -546,7 +586,7 @@ impl SongEditor {
                             let room =
                                 Frame::new(across / 4.0, down / 4.0, across / 2.0, down / 2.0);
                             let frame = Frame::centred(width as f32, height as f32, room);
-                            this.add_object(Object::new(frame, Content::Picture { path }), window, cx);
+                            this.add_object(Object::picture(frame, path), window, cx);
                         }
                         Err(path) => {
                             let name = path.file_name().unwrap_or_default().to_string_lossy();
@@ -562,11 +602,126 @@ impl SongEditor {
 
     /// Changes the selected object as one step of undo.
     fn change_object(&mut self, cx: &mut Context<Self>, change: impl FnOnce(&mut Object)) {
-        if let Some(Element::Object(index)) = self.selected {
+        if let Some(Element::Object(_)) = self.selected {
             self.remember(cx);
+            self.alter_object(cx, change);
+        }
+    }
+
+    /// Opens the dialog for the selected picture.
+    fn adjust_picture(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(Element::Object(index)) = self.selected else { return };
+        let Content::Picture { path, adjust } = &self.slide().objects[index].content else { return };
+        let media = Media::new(path.clone(), MediaKind::Image);
+        let media = Media { adjust: *adjust, ..media };
+        let dialog = cx.new(|cx| AdjustEditor::new(&media, cx));
+        let events = cx.subscribe_in(&dialog, window, |this, _, event, window, cx| {
+            this.adjusting = None;
+            if let AdjustEvent::Done(new) = *event {
+                this.change_object(cx, |object| {
+                    if let Content::Picture { adjust, .. } = &mut object.content {
+                        *adjust = new;
+                    }
+                });
+            }
+            this.take_focus(window, cx);
+            cx.notify();
+        });
+        dialog.update(cx, |dialog, cx| dialog.focus(window, cx));
+        self.adjusting = Some((dialog, events));
+        cx.notify();
+    }
+
+    fn alter_object(&mut self, cx: &mut Context<Self>, change: impl FnOnce(&mut Object)) {
+        if let Some(Element::Object(index)) = self.selected {
             change(&mut self.slide_mut().objects[index]);
             cx.notify();
         }
+    }
+
+    /// The colour something has now, that of the theme included.
+    fn color_of(&self, paint: Paint, cx: &App) -> Option<u32> {
+        if paint == Paint::Words {
+            let editor = self.editor.read(cx);
+            return Some(editor.current_style().color.unwrap_or(editor.defaults.color));
+        }
+        let Some(Element::Object(index)) = self.selected else { return None };
+        match self.slide().objects.get(index)?.content {
+            Content::Shape { fill, .. } if paint == Paint::Fill => fill,
+            Content::Shape { line, .. } => line,
+            _ => None,
+        }
+    }
+
+    /// Paints the selected words or shape; without a colour, words follow the
+    /// theme and a shape has no such part.
+    fn paint(&mut self, paint: Paint, color: Option<u32>, cx: &mut Context<Self>) {
+        if paint == Paint::Words {
+            self.editor.update(cx, |editor, cx| {
+                editor.update_style(cx, |style| style.color = color);
+            });
+            return;
+        }
+        // The picker is open and has made its step.
+        if self.picking != Some((paint, true)) {
+            self.remember(cx);
+        }
+        self.alter_object(cx, |object| {
+            if let Content::Shape { fill, line, .. } = &mut object.content {
+                *(if paint == Paint::Fill { fill } else { line }) = color;
+            }
+        });
+    }
+
+    /// Takes a colour from the picker. Its sliders send many of them, which
+    /// are one step of undo as long as it stays open.
+    fn pick(&mut self, paint: Paint, color: u32, cx: &mut Context<Self>) {
+        let first = self.picking == Some((paint, false));
+        if first && paint == Paint::Words {
+            self.editor.update(cx, |editor, cx| editor.begin_group(cx));
+        }
+        self.paint(paint, Some(color), cx);
+        if first {
+            self.picking = Some((paint, true));
+        }
+    }
+
+    /// Follows a picker that opens or closes.
+    fn picker_moved(&mut self, paint: Paint, window: &mut Window, cx: &mut Context<Self>) {
+        let picker = &self.pickers[paint as usize];
+        let open = picker.read(cx).is_open();
+        let known = self.picking.is_some_and(|(open, _)| open == paint);
+        if open && !known {
+            self.picking = Some((paint, false));
+            if let Some(color) = self.color_of(paint, cx) {
+                picker.update(cx, |picker, cx| picker.set_value(rgb(color), window, cx));
+            }
+        } else if !open && known {
+            self.picking = None;
+            if paint == Paint::Words {
+                self.editor.update(cx, |editor, cx| editor.end_group(cx));
+            }
+            cx.on_next_frame(window, |this, window, cx| this.take_focus(window, cx));
+        }
+    }
+
+    fn has_own_colors(&self) -> bool {
+        self.slides.iter().any(Slide::has_own_colors)
+    }
+
+    /// Lets all words of all slides have the colour of the theme.
+    fn use_theme_colors(&mut self, cx: &mut Context<Self>) {
+        self.remember(cx);
+        self.slides.iter_mut().for_each(Slide::use_theme_colors);
+        let element = self.selected.filter(|_| self.editing);
+        if let Some(document) = element.and_then(|it| self.slide().document(it)).cloned() {
+            self.editor.update(cx, |editor, cx| {
+                let caret = editor.caret();
+                editor.set_document(document, cx);
+                editor.set_caret(caret, cx);
+            });
+        }
+        cx.notify();
     }
 
     fn remove_object(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<Object> {
@@ -700,6 +855,10 @@ impl SongEditor {
 
     fn run(&mut self, command: Command, window: &mut Window, cx: &mut Context<Self>) {
         let step = 1.25;
+        // The dialog in front comes first.
+        if self.adjusting.is_some() {
+            return;
+        }
         match command {
             Command::SaveEdit => self.save(cx),
             // The rest needs the slides to be in view.
@@ -776,8 +935,9 @@ impl SongEditor {
                     .flex()
                     .flex_col()
                     .gap_3()
-                    .overflow_y_scroll()
-                    .children(tiles),
+                    .children(tiles)
+                    .scrolls_down()
+                    .follow(&self.slide_scroll),
             )
             .child(
                 div()
@@ -830,6 +990,9 @@ impl SongEditor {
 
 impl Render for SongEditor {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if let Some(offset) = self.bars.moved() {
+            self.view.scroll_to(offset.x.into(), offset.y.into());
+        }
         self.place_editor(window, cx);
         let kind = if self.deck { "Presentation" } else { "Song" };
         let title = self.fields[0].read(cx).value();
@@ -904,5 +1067,6 @@ impl Render for SongEditor {
                 ),
             )
             .child(div().flex().flex_1().min_h_0().px(px(5.0)).pb(px(5.0)).child(body))
+            .children(self.adjusting.as_ref().map(|(dialog, _)| dialog.clone()))
     }
 }

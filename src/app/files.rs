@@ -2,8 +2,17 @@
 //! where they were in other folders.
 
 use super::Item;
-use crate::{media::Media, object::Content, slide::Theme};
-use std::path::{Path, PathBuf};
+use crate::{
+    fonts::Used,
+    media::Media,
+    object::Content,
+    slide::Theme,
+    text::model::{Paragraph, REGULAR, SpanStyle},
+};
+use std::{
+    collections::BTreeSet,
+    path::{Path, PathBuf},
+};
 
 /// Where a path leads nowhere, a file of the same name in one of the folders
 /// takes its place. Without one it stays, as it may be right elsewhere.
@@ -39,10 +48,33 @@ pub fn in_item(item: &mut Item, visit: &mut impl FnMut(&mut PathBuf)) {
             in_media(media, visit);
         }
         for object in &mut slide.objects {
-            if let Content::Picture { path } = &mut object.content {
+            if let Content::Picture { path, .. } = &mut object.content {
                 visit(path);
             }
         }
+    }
+}
+
+/// The fonts that an item is shown in, with those of the small print.
+pub fn fonts_in_item(item: &Item, used: &mut BTreeSet<Used>) {
+    let defaults = item.theme.text();
+    let mut add = |style: &SpanStyle, most: u16| {
+        used.insert(Used {
+            family: defaults.family_of(style).to_string(),
+            weight: defaults.weight_of(style).min(most),
+            italic: style.italic,
+        });
+    };
+    let documents = item.slides.iter().flat_map(|slide| slide.documents());
+    let spans = documents.flat_map(|document| &document.paragraphs).flat_map(Paragraph::full_spans);
+    let mut words = item.slides.iter().any(|slide| !slide.caption.is_empty());
+    for span in spans {
+        add(&span.style, u16::MAX);
+        words = true;
+    }
+    if words {
+        add(&SpanStyle::default(), u16::MAX);
+        add(&SpanStyle::default(), REGULAR);
     }
 }
 
