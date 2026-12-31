@@ -283,5 +283,5 @@ cargo run --release --bin seed -- eng-kjv2006_usfx.xml abc-folder/ assets/preset
 GitHub Actions tests every push to `main` and builds it for Linux and Windows. To release, raise `version` in `Cargo.toml` and push a tag with the same number:
 
 ```sh
-git tag v0.5.2 && git push origin v0.5.2
+git tag v0.5.3 && git push origin v0.5.3
 ```
