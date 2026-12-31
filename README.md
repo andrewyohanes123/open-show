@@ -19,6 +19,7 @@ A presentation app for worship services. It takes songs, Bible verses, media and
 - **Presentations** with text boxes, pictures and shapes on a canvas you can zoom, and PowerPoint import.
 - **Themes** with moving backgrounds and borders. Make your own from any picture or video, and use one for the whole schedule with a click.
 - **Schedules in one file**, with their themes, pictures and videos, that open with a double click on any computer.
+- **Undo** for changes to the schedule, the library and the themes, and a menu for everything with a right click.
 - **Keyboard shortcuts** much like EasyWorship's, which you can change.
 - **Light and dark mode**, or the same as the computer.
 
@@ -53,7 +54,15 @@ OpenShow starts with a home screen: the schedules you opened or saved last, *New
 1. **Library** (bottom): choose a tab, search, and press `+` or drag an item to add it to the schedule.
 2. **Schedule** (left): select an item to show it. Drag to reorder: a line shows where the item will land. Press the pencil to edit. This edits the copy in the schedule, not the song in the library.
 3. **Live** (top): the slides of the item on the screens. Click any slide to jump to it.
-4. **Output** turns the screens on. Choose what each screen shows, and its shape, brightness and theme, in the **Screens** tab.
+4. **Start** turns the screens on, and **Stop** turns them off. Choose what each screen shows, and its shape, brightness and theme, in the **Screens** tab.
+
+### Right click and undo
+
+Click anything with the right mouse button to see what you can do with it: items in the schedule, songs, verses, Bibles, media, presentations, themes, slides, and what is on a slide in the editor. The menu is about what is under the pointer and names it. Opening it never selects anything in the main window, so the screens stay as they are. The keys beside the choices work on the selected item.
+
+Items you copy or cut in the schedule can be pasted into another schedule, too, until you close OpenShow. Other programs do not see them.
+
+`Ctrl+Z` takes back the last change and `Ctrl+Y` does it again, up to 50 steps. *Undo* in the status bar says what comes next. This covers items added, deleted, pasted, moved, edited or given another theme, songs and presentations in the library, changes to media, and themes. Undo never brings another item or slide to the screens. Opening another schedule empties the list. What is live, the setup of the screens, imports and removed Bibles cannot be undone.
 
 ### Live mode and Studio mode
 
@@ -106,8 +115,6 @@ Click a theme in the **Themes** tab to use it for the selected item and for what
 - *Copy style* gives other themes the font, weight, size, margin, shadow and borders of the current one, and its colours if you like. They keep their names and backgrounds.
 - *Use the theme's colours in the selected item* in the **Schedule** menu lets all words of an item have the colour of the theme, also those with a colour of their own.
 
-*Undo* in the status bar, or `Ctrl+Z`, takes back a theme for all items and the colours of an item, up to 20 steps, as long as the schedule was not changed in another way since.
-
 The font list shows the fonts of the computer. The list beside it has the weights of the chosen font, from *Thin* to *Black*, as far as it has them. Two fonts come with OpenShow, so they are there on every computer: *Liberation Sans*, which has the measurements of Arial, and *Inter*, which has every weight and is easy to read from afar.
 
 *New from picture or video* in the **Themes** tab makes a theme from each file you choose. OpenShow picks dark or light text and dims the picture just enough to keep the words readable. You can change both, and *Automatic* brings its choice back.
@@ -149,14 +156,18 @@ Most of these are EasyWorship 7's. The arrow keys are the other way round: left 
 | `V` / `C`, a number, then `Enter` | Go to that verse / chorus |
 | `Ctrl+L` | Show logo |
 | `Ctrl+B` | Black screen |
-| `Ctrl+C` | Clear text |
+| `Ctrl+Shift+C` | Clear text |
 | `Ctrl+Space` | Switch between output and controls |
 
 | Schedule and alerts | |
 |---|---|
 | `Ctrl+O` / `Ctrl+S` | Open / save schedule |
-| `Ctrl+Delete` | Remove the selected item |
-| `Ctrl+Z` | Undo the last theme change of items |
+| `Ctrl+E` | Edit the selected item |
+| `Ctrl+D` | Duplicate it |
+| `Ctrl+X` / `Ctrl+C` | Cut / copy it |
+| `Ctrl+V` | Paste after it |
+| `Ctrl+Delete` | Delete it |
+| `Ctrl+Z` / `Ctrl+Y` | Undo / redo the last change |
 | `Ctrl+N` | Open alerts |
 | `Ctrl+M` | New message on the live screen |
 | `Ctrl+F` | New message for the stage only |
@@ -176,7 +187,7 @@ Most of these are EasyWorship 7's. The arrow keys are the other way round: left 
 | `Ctrl+B` / `I` / `U` | Bold / italic / underline |
 | `Ctrl+L` / `E` / `R` / `J` | Align left / centre / right / justify |
 
-You can give a key to every other command too, such as Studio mode, song credits, turning the output on or opening a library tab.
+You can give a key to every other command too, such as Studio mode, song credits, starting the output or opening a library tab.
 
 ## Fill your library
 

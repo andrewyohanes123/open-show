@@ -121,7 +121,7 @@ impl Shell {
         self.reload_menus(cx);
     }
 
-    fn forget(&mut self, path: &Path, cx: &mut Context<Self>) {
+    pub(super) fn forget(&mut self, path: &Path, cx: &mut Context<Self>) {
         self.remember(cx, |prefs| prefs.recent.retain(|recent| recent.path != path));
         let last = self.state.read(cx).prefs.recent.len().saturating_sub(1);
         if let Some(home) = &mut self.home {
@@ -156,7 +156,8 @@ impl Shell {
             return false;
         }
         match command {
-            GoLive | EditItem | RemoveItem => true,
+            GoLive | EditItem | DuplicateItem | CutItem | CopyItem | PasteItem | RemoveItem
+            | UndoChange | RedoChange | ThemeForAll | ThemeColors => true,
             _ if command.group() == "Move" => true,
             _ => {
                 if command.group() == "Library" {
@@ -241,6 +242,7 @@ impl Shell {
                     window.focus(&this.focus, cx);
                     this.open_recent(chosen.clone(), cx);
                 }))
+                .context_menu(Self::file_menu(path.clone(), cx))
         });
         let list = if recent.is_empty() {
             hint("Schedules you open or save appear here.").into_any_element()

@@ -1,7 +1,10 @@
 //! Media and presentation storage, and the song usage report.
 
-use super::Database;
-use crate::{app::Item, media::{Media, MediaKind, adjust::Adjust}};
+use super::{Database, Table};
+use crate::{
+    app::Item,
+    media::{Media, MediaKind, adjust::Adjust},
+};
 use anyhow::Result;
 use rusqlite::params;
 
@@ -23,12 +26,30 @@ impl Database {
         let poster = media.poster.as_ref().map(|poster| poster.to_string_lossy());
         // Importing a file again refreshes it rather than listing it twice.
         Ok(self.conn.query_row(
-            "INSERT INTO media (kind, title, path, poster) VALUES (?1, ?2, ?3, ?4)
+            "INSERT INTO media (id, kind, title, path, poster) VALUES (?1, ?2, ?3, ?4, ?5)
              ON CONFLICT (path) DO UPDATE SET title=excluded.title, poster=excluded.poster
              RETURNING id",
-            params![kind, title, path, poster],
+            params![Self::free_id(&self.conn, Table::Media)?, kind, title, path, poster],
             |row| row.get(0),
         )?)
+    }
+
+    /// Puts an entry back the way it was, even if it was deleted.
+    pub fn restore_media(&self, entry: &MediaEntry) -> Result<()> {
+        let MediaEntry { id, title, media } = entry;
+        if self.media_entry(*id)?.is_none() {
+            // The same file may have been imported again since.
+            let path = media.path.to_string_lossy();
+            self.conn.execute("DELETE FROM media WHERE path=?1", [&path])?;
+            let new = self.add_media(title, media)?;
+            self.conn.execute("UPDATE media SET id=?2 WHERE id=?1", [new, *id])?;
+        }
+        self.trim_media(*id, media.trim_start_ms, media.trim_end_ms)?;
+        self.adjust_media(*id, media.adjust)
+    }
+
+    pub fn media_entry(&self, id: i64) -> Result<Option<MediaEntry>> {
+        Ok(self.media()?.into_iter().find(|entry| entry.id == id))
     }
 
     pub fn media(&self) -> Result<Vec<MediaEntry>> {
@@ -81,12 +102,12 @@ impl Database {
 
     /// Forgets the entry; the user's own file stays where it is.
     pub fn delete_media(&self, id: i64) -> Result<()> {
-        self.conn.execute("DELETE FROM media WHERE id=?1", [id])?;
-        Ok(())
+        Self::delete_row(&self.conn, Table::Media, id)
     }
 
     pub fn save_presentation(&self, id: Option<i64>, item: &Item) -> Result<i64> {
         let body = serde_json::to_string(item)?;
+        let id = id.map_or_else(|| Self::free_id(&self.conn, Table::Presentation), Ok)?;
         Ok(self.conn.query_row(
             "INSERT INTO presentation (id, title, body) VALUES (?1, ?2, ?3)
              ON CONFLICT (id) DO UPDATE SET title=excluded.title, body=excluded.body
@@ -110,8 +131,11 @@ impl Database {
     }
 
     pub fn delete_presentation(&self, id: i64) -> Result<()> {
-        self.conn.execute("DELETE FROM presentation WHERE id=?1", [id])?;
-        Ok(())
+        Self::delete_row(&self.conn, Table::Presentation, id)
+    }
+
+    pub fn presentation(&self, id: i64) -> Result<Option<Item>> {
+        Ok(self.presentations()?.into_iter().find(|(other, _)| *other == id).map(|(_, item)| item))
     }
 
     /// How often each song was shown, as CSV for a licence report.
@@ -159,6 +183,20 @@ mod tests {
         assert_eq!(db.media().unwrap()[0].media.adjust, adjust);
         db.adjust_media(id, Adjust::default()).unwrap();
         assert!(db.media().unwrap()[0].media.adjust.is_plain());
+    }
+
+    #[test]
+    fn deleted_media_comes_back_even_if_it_was_imported_again() {
+        let db = Database::in_memory().unwrap();
+        let clip = Media::new("/tmp/clip.mp4".into(), MediaKind::Video);
+        let id = db.add_media("Clip", &clip).unwrap();
+        db.trim_media(id, 1500, Some(4000)).unwrap();
+        db.adjust_media(id, Adjust { contrast: 20, ..Adjust::default() }).unwrap();
+        let entry = db.media_entry(id).unwrap().unwrap();
+        db.delete_media(id).unwrap();
+        assert_ne!(db.add_media("Again", &clip).unwrap(), id);
+        db.restore_media(&entry).unwrap();
+        assert_eq!(db.media().unwrap(), [entry]);
     }
 
     #[test]

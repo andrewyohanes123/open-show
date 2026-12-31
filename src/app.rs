@@ -1,10 +1,12 @@
 //! Application state: the schedule and what is being previewed and shown.
 
 mod files;
+mod history;
 mod place;
 mod preferences;
 pub mod schedule_file;
 
+pub use history::{Done, shortened};
 pub use preferences::{Preferences, Recent, SlideView, WindowSize};
 
 use crate::{
@@ -27,6 +29,7 @@ use crate::{
 };
 use anyhow::{Context as _, Result};
 use gpui_kit::{App, AppContext as _, Context, Entity, EntityId, Task};
+use history::{History, Shift, step_name};
 use place::Place;
 use schedule_file::Places;
 use serde::{Deserialize, Serialize};
@@ -42,9 +45,6 @@ const LINES_PER_SLIDE: usize = 6;
 /// How long a song is on the screen before the usage report counts it, so
 /// that passing over songs on the way to another one leaves no trace.
 const COUNTED_AFTER: Duration = Duration::from_secs(10);
-
-/// Each step keeps a copy of the schedule, so there has to be an end.
-const UNDO_STEPS: usize = 20;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -373,21 +373,6 @@ struct Airing {
     timer: Option<Task<()>>,
 }
 
-/// All that a change to several items at once may have replaced.
-#[derive(PartialEq)]
-struct Looks {
-    schedule: Vec<Item>,
-    preview: Option<Item>,
-    live: Option<Item>,
-}
-
-/// One change of that kind.
-struct Undo {
-    name: &'static str,
-    before: Looks,
-    after: Looks,
-}
-
 pub struct AppState {
     pub db: Database,
     pub schedule: Vec<Item>,
@@ -404,8 +389,7 @@ pub struct AppState {
     pub screen: Screen,
     pub themes: Vec<Theme>,
     pub theme: usize,
-    /// The last one comes at the end.
-    undo: Vec<Undo>,
+    history: History,
     /// Text running along the bottom of the live screen.
     pub message: Option<String>,
     /// A child's number shown in the corner to call their parents.
@@ -598,13 +582,14 @@ impl AppState {
     }
 
     /// Adjusts a picture or video wherever the schedule shows it for itself.
-    pub fn adjust_media(&mut self, path: &Path, adjust: Adjust) {
+    fn adjust_entries(&mut self, path: &Path, adjust: Adjust) {
         let shows = |item: &Item| {
             item.kind == Kind::Media
                 && item.slides.iter().flat_map(|slide| &slide.media).any(|media| media.path == path)
         };
-        let entries: Vec<usize> = (0..self.schedule.len()).filter(|i| shows(&self.schedule[*i])).collect();
-        self.restyle("Adjust", &entries, |item| {
+        let entries: Vec<usize> =
+            (0..self.schedule.len()).filter(|i| shows(&self.schedule[*i])).collect();
+        self.restyle(&entries, |item| {
             let media = item.slides.iter_mut().filter_map(|slide| slide.media.as_mut());
             media.filter(|media| media.path == path).for_each(|media| media.adjust = adjust);
         });
@@ -759,14 +744,31 @@ impl AppState {
     /// Live mode that is the one on the screens, which change at once; Studio
     /// mode only prepares it.
     pub fn choose_theme(&mut self, index: usize) {
-        let Some(theme) = self.themes.get(index).cloned() else { return };
-        self.theme = index;
-        let entry = self.selected.entry().and_then(|at| self.schedule.get_mut(at));
-        let live = self.live.as_mut().filter(|_| !self.prefs.studio);
-        let cues = self.preview.iter_mut().chain(live).map(|cue| &mut cue.item);
-        for item in cues.chain(entry) {
-            item.set_theme(theme.clone());
-        }
+        let Some(theme) = self.themes.get(index).cloned() else {
+            return;
+        };
+        self.record(step_name("theme", &theme.name), None, |state| {
+            state.theme = index;
+            let entry = state.selected.entry().and_then(|at| state.schedule.get_mut(at));
+            let live = state.live.as_mut().filter(|_| !state.prefs.studio);
+            let cues = state.preview.iter_mut().chain(live).map(|cue| &mut cue.item);
+            for item in cues.chain(entry) {
+                item.set_theme(theme.clone());
+            }
+        });
+    }
+
+    /// Gives one entry of the schedule another theme, and the screens too if
+    /// it is on them, except in Studio mode.
+    pub fn set_entry_theme(&mut self, entry: usize, theme: usize) {
+        let (Some(item), Some(theme)) = (self.schedule.get(entry), self.themes.get(theme)) else {
+            return;
+        };
+        let (name, theme) = (step_name("theme of", &item.title), theme.clone());
+        self.record(name, None, |state| {
+            state.restyle(&[entry], |item| item.set_theme(theme.clone()));
+            state.follow_theme();
+        });
     }
 
     /// Makes the theme of the selected entry the current one, so that is the
@@ -779,26 +781,32 @@ impl AppState {
         }
     }
 
-    /// Gives every item in the schedule the current theme, except for those
-    /// that bring their own look. Returns how many have it now.
-    pub fn use_theme_for_all(&mut self) -> usize {
-        let theme = self.current_theme().clone();
+    /// Gives every item in the schedule this theme, except for those that
+    /// bring their own look. Returns how many have it now.
+    pub fn use_theme_for_all(&mut self, index: usize) -> usize {
+        let Some(theme) = self.themes.get(index).cloned() else {
+            return 0;
+        };
+        self.theme = index;
         let all: Vec<usize> = (0..self.schedule.len())
             .filter(|index| !self.schedule[*index].has_own_look())
             .collect();
-        self.restyle("theme for all items", &all, |item| item.set_theme(theme.clone()));
+        self.record("theme for all items".into(), None, |state| {
+            state.restyle(&all, |item| item.set_theme(theme.clone()))
+        });
         all.len()
     }
 
     /// Lets the words of an entry have the colours of its theme.
     pub fn use_theme_colors(&mut self, index: usize) {
-        self.restyle("theme colours", &[index], Item::use_theme_colors);
+        self.record("theme colours".into(), None, |state| {
+            state.restyle(&[index], Item::use_theme_colors)
+        });
     }
 
     /// Changes the look of entries, and of what is prepared or on the screens
     /// of them. As with themes, Studio mode leaves the screens alone.
-    fn restyle(&mut self, name: &'static str, entries: &[usize], change: impl Fn(&mut Item)) {
-        let before = self.looks();
+    fn restyle(&mut self, entries: &[usize], change: impl Fn(&mut Item)) {
         let selected = self.selected().filter(|index| entries.contains(index));
         let live = self.live_entry().filter(|index| entries.contains(index));
         let live = self.live.as_mut().filter(|_| live.is_some() && !self.prefs.studio);
@@ -811,71 +819,35 @@ impl AppState {
                 change(item);
             }
         }
-        let after = self.looks();
-        if after != before {
-            // What was done otherwise in between cannot be taken back, and
-            // neither can anything before that.
-            if self.undo.last().is_some_and(|last| last.after.schedule != before.schedule) {
-                self.undo.clear();
-            }
-            self.undo.push(Undo { name, before, after });
-            if self.undo.len() > UNDO_STEPS {
-                self.undo.remove(0);
-            }
-        }
     }
 
-    fn looks(&self) -> Looks {
-        let item = |cue: &Option<Cue>| cue.as_ref().map(|cue| cue.item.clone());
-        Looks {
-            schedule: self.schedule.clone(),
-            preview: item(&self.preview),
-            live: item(&self.live),
-        }
-    }
-
-    /// What can be taken back. Nothing once the schedule has changed again, or
-    /// that change would be lost with it.
-    pub fn undoable(&self) -> Option<&'static str> {
-        let undo = self.undo.last()?;
-        (undo.after.schedule == self.schedule).then_some(undo.name)
-    }
-
-    pub fn undo_looks(&mut self) {
-        if self.undoable().is_none() {
+    /// Gives other themes the text and borders of this one, and with them
+    /// every item that uses those.
+    pub fn copy_style(&mut self, from: usize, to: &[usize], colors: bool) {
+        let Some(style) = self.themes.get(from).cloned() else {
             return;
-        }
-        let Some(Undo { before, after, .. }) = self.undo.pop() else { return };
-        self.schedule = before.schedule;
-        let live = self.live.as_mut().filter(|_| !self.prefs.studio);
-        let cues = [(self.preview.as_mut(), before.preview, after.preview), (live, before.live, after.live)];
-        for (cue, before, after) in cues {
-            // Something else may be there by now.
-            if let (Some(cue), Some(before)) = (cue, before)
-                && Some(&cue.item) == after.as_ref()
-            {
-                cue.item = before;
+        };
+        self.record(step_name("copied style of", &style.name), None, |state| {
+            for &index in to {
+                if let Some(theme) = state.themes.get(index).filter(|_| index != from) {
+                    state.alter_theme(index, theme.styled_like(&style, colors));
+                }
             }
-        }
-        self.follow_theme();
-    }
-
-    /// Gives other themes the text and borders of the current one, and with
-    /// them every item that uses those.
-    pub fn copy_style(&mut self, to: &[usize], colors: bool) {
-        let from = self.current_theme().clone();
-        for &index in to {
-            if let Some(theme) = self.themes.get(index).filter(|_| index != self.theme) {
-                self.change_theme(index, theme.styled_like(&from, colors));
-            }
-        }
+        });
     }
 
     /// Adds a theme under a name no other theme has, and selects it.
     pub fn add_theme(&mut self, mut theme: Theme) {
         theme.name = self.free_theme_name(&theme.name, None);
-        self.themes.push(theme);
-        self.theme = self.themes.len() - 1;
+        self.record(step_name("new theme", &theme.name), None, |state| {
+            state.themes.push(theme);
+            state.theme = state.themes.len() - 1;
+        });
+    }
+
+    /// Chooses the logo, or the built-in one with `None`.
+    pub fn set_logo(&mut self, logo: Option<PathBuf>) {
+        self.record("choice of logo".into(), None, |state| state.logo = logo);
     }
 
     /// Screens refer to themes by name, so names must stay distinct.
@@ -891,7 +863,7 @@ impl AppState {
 
     /// Applies an edited theme everywhere it is used. In Studio mode that does
     /// not include what the congregation is seeing right now.
-    pub fn change_theme(&mut self, index: usize, mut theme: Theme) {
+    fn alter_theme(&mut self, index: usize, mut theme: Theme) {
         theme.name = self.free_theme_name(&theme.name, Some(index));
         let old = std::mem::replace(&mut self.themes[index], theme.clone()).name;
         let live = self.live.as_mut().filter(|_| !self.prefs.studio);
@@ -905,13 +877,21 @@ impl AppState {
     }
 
     pub fn remove_theme(&mut self, index: usize) {
-        if self.themes.len() > 1 && index < self.themes.len() {
-            let name = self.themes.remove(index).name;
-            self.theme = self.theme.min(self.themes.len() - 1);
-            for setup in self.screens.values_mut().filter(|s| s.theme.as_ref() == Some(&name)) {
+        if self.themes.len() <= 1 || index >= self.themes.len() {
+            return;
+        }
+        let name = self.themes[index].name.clone();
+        self.record(step_name("delete theme", &name), None, |state| {
+            state.themes.remove(index);
+            // The current one stays the current one.
+            if index < state.theme {
+                state.theme -= 1;
+            }
+            state.theme = state.theme.min(state.themes.len() - 1);
+            for setup in state.screens.values_mut().filter(|s| s.theme.as_ref() == Some(&name)) {
                 setup.theme = None;
             }
-        }
+        });
     }
 
     pub fn new(db: Database) -> Self {
@@ -927,7 +907,7 @@ impl AppState {
             screen: Screen::default(),
             themes: Theme::presets(),
             theme: 0,
-            undo: Vec::new(),
+            history: History::default(),
             message: None,
             nursery: None,
             stage_message: None,
@@ -975,13 +955,47 @@ impl AppState {
 
     /// Adds an item before entry `index`, or at the end if there is none.
     pub fn insert(&mut self, index: usize, item: Item) {
-        let index = index.min(self.schedule.len());
-        self.schedule.insert(index, item);
-        self.selected.inserted(index);
-        self.live_at.inserted(index);
-        if self.prefs.studio {
-            self.select(index);
+        self.insert_as("add", index, item);
+    }
+
+    /// The same for an item that was copied before.
+    pub fn paste(&mut self, index: usize, item: Item) {
+        self.insert_as("paste", index, item);
+    }
+
+    /// Adds a copy of an entry right after it.
+    pub fn duplicate(&mut self, index: usize) {
+        if let Some(item) = self.schedule.get(index).cloned() {
+            self.insert_as("duplicate", index + 1, item);
         }
+    }
+
+    fn insert_as(&mut self, action: &str, index: usize, item: Item) {
+        let index = index.min(self.schedule.len());
+        self.record(step_name(action, &item.title), Some(Shift::Inserted(index)), |state| {
+            state.schedule.insert(index, item);
+            state.selected.inserted(index);
+            state.live_at.inserted(index);
+            if state.prefs.studio {
+                state.select(index);
+            }
+        });
+    }
+
+    /// Replaces an entry with what was edited.
+    pub fn replace(&mut self, index: usize, item: Item) {
+        if index >= self.schedule.len() {
+            return;
+        }
+        self.record(step_name("edit", &item.title), None, |state| {
+            state.schedule[index] = item;
+            // Live mode shows it only when it is selected again.
+            if state.prefs.studio {
+                state.select(index);
+            } else {
+                state.follow_theme();
+            }
+        });
     }
 
     pub fn selected(&self) -> Option<usize> {
@@ -1014,6 +1028,11 @@ impl AppState {
         }
     }
 
+    /// What is prepared from the library rather than from the schedule.
+    pub fn library_cue(&self) -> Option<&Cue> {
+        self.preview.as_ref().filter(|_| !self.prefs.studio || self.selected().is_none())
+    }
+
     /// The entry that is on the screen, if it is in the schedule.
     pub fn live_entry(&self) -> Option<usize> {
         self.live.as_ref().and(self.live_at.entry())
@@ -1027,20 +1046,35 @@ impl AppState {
     }
 
     pub fn remove(&mut self, index: usize) {
-        if index < self.schedule.len() {
-            self.schedule.remove(index);
-            self.selected.removed(index);
-            self.live_at.removed(index);
-        }
+        self.remove_as("delete", index);
+    }
+
+    /// Takes an entry out to put it elsewhere. What is live stays.
+    pub fn cut(&mut self, index: usize) -> Option<Item> {
+        self.remove_as("cut", index)
+    }
+
+    fn remove_as(&mut self, action: &str, index: usize) -> Option<Item> {
+        let item = self.schedule.get(index)?.clone();
+        self.record(step_name(action, &item.title), Some(Shift::Removed(index)), |state| {
+            state.schedule.remove(index);
+            state.selected.removed(index);
+            state.live_at.removed(index);
+        });
+        Some(item)
     }
 
     pub fn reorder(&mut self, from: usize, to: usize) {
-        if from < self.schedule.len() && to < self.schedule.len() && from != to {
-            let item = self.schedule.remove(from);
-            self.schedule.insert(to, item);
-            self.selected.moved(from, to);
-            self.live_at.moved(from, to);
+        if from >= self.schedule.len() || to >= self.schedule.len() || from == to {
+            return;
         }
+        let name = step_name("move", &self.schedule[from].title);
+        self.record(name, Some(Shift::Moved(from, to)), |state| {
+            let item = state.schedule.remove(from);
+            state.schedule.insert(to, item);
+            state.selected.moved(from, to);
+            state.live_at.moved(from, to);
+        });
     }
 
     /// Prepares something from the library.
@@ -1184,6 +1218,7 @@ impl AppState {
     /// Starts at the top of another schedule. What is live stays until
     /// something else is selected.
     pub fn replace_schedule(&mut self, items: Vec<Item>) {
+        self.forget_steps();
         self.schedule = items;
         self.selected = Place::default();
         self.live_at = Place::default();
@@ -1377,10 +1412,10 @@ mod tests {
             state.select(0);
             state.choose_theme(0);
             assert_eq!((state.schedule[0].theme.name.as_str(), state.theme), ("One", 0));
-            state.use_theme_for_all();
+            state.use_theme_for_all(0);
             state.select(1);
             assert_eq!(current(&state), "One");
-            state.undo_looks();
+            state.undo().unwrap();
             assert_eq!(current(&state), "Three");
         }
     }
@@ -1678,10 +1713,9 @@ mod tests {
             state.select(2);
             state.go_live();
             let (before, live) = (state.schedule.clone(), state.live.clone());
-            assert_eq!(state.undoable(), None);
+            let last = state.undoable().map(str::to_owned);
 
-            state.theme = 3;
-            assert_eq!(state.use_theme_for_all(), 2);
+            assert_eq!(state.use_theme_for_all(3), 2);
             let names: Vec<&str> = state.schedule.iter().map(|i| i.theme.name.as_str()).collect();
             // A picture keeps its black bars.
             assert_eq!(names, ["Paper", "", "Paper"]);
@@ -1691,17 +1725,18 @@ mod tests {
                 assert_eq!(state.preview.as_ref().unwrap().item.theme.name, "Paper");
             }
 
-            assert!(state.undoable().is_some());
-            state.undo_looks();
+            state.undo().unwrap();
             assert_eq!((&state.schedule, &state.live), (&before, &live));
-            assert_eq!(state.undoable(), None);
+            assert_eq!(state.undoable(), last.as_deref());
 
-            // Taking it back must not take back what was done since.
-            state.use_theme_for_all();
+            // What was done since is taken back first.
+            state.use_theme_for_all(3);
+            let themed = state.schedule.clone();
             state.remove(0);
-            assert_eq!(state.undoable(), None);
-            state.undo_looks();
-            assert_eq!(state.schedule.len(), 2);
+            state.undo().unwrap();
+            assert_eq!(state.schedule, themed);
+            state.undo().unwrap();
+            assert_eq!(state.schedule, before);
         }
     }
 
@@ -1711,8 +1746,7 @@ mod tests {
         state.add(Item::from_song(&song(), &Theme::default()));
         state.show(Item::from_song(&song(), &Theme::default()));
         state.go_live();
-        state.theme = 3;
-        assert_eq!(state.use_theme_for_all(), 1);
+        assert_eq!(state.use_theme_for_all(3), 1);
         assert_eq!(state.live.as_ref().unwrap().item.theme.name, "Dusk");
     }
 
@@ -1724,6 +1758,7 @@ mod tests {
         assert!(!serde_json::to_string(&one).unwrap().contains("adjust"));
         let theme = Theme { media: Some(one.clone()), ..Theme::default() };
         let mut state = state();
+        let id = state.db.add_media("One", &one).unwrap();
         state.add(Item::from_song(&song(), &theme));
         state.add(Item::from_media("One".into(), Kind::Media, vec![one.clone()]));
         state.add(Item::from_media("Two".into(), Kind::Media, vec![two]));
@@ -1731,7 +1766,9 @@ mod tests {
         let before = state.schedule.clone();
 
         let adjust = Adjust { contrast: 30, ..Adjust::default() };
-        state.adjust_media(&one.path, adjust);
+        state.adjust_media(id, adjust).unwrap();
+        let stored = |state: &AppState| state.db.media_entry(id).unwrap().unwrap().media.adjust;
+        assert_eq!(stored(&state), adjust);
         let of = |item: &Item| item.slides[0].media.as_ref().map(|media| media.adjust);
         assert_eq!(of(&state.schedule[1]), Some(adjust));
         assert_eq!(of(&state.live.as_ref().unwrap().item), Some(adjust));
@@ -1741,8 +1778,8 @@ mod tests {
         state.adjusted(|media| adjusted += usize::from(media.adjust == adjust));
         assert_eq!(adjusted, 2, "live and in the schedule");
 
-        state.undo_looks();
-        assert_eq!(state.schedule, before);
+        state.undo().unwrap();
+        assert_eq!((&state.schedule, stored(&state)), (&before, Adjust::default()));
         assert_eq!(of(&state.live.as_ref().unwrap().item), Some(Adjust::default()));
     }
 
@@ -1769,20 +1806,19 @@ mod tests {
         // Nothing but the colour changes, and the screens follow.
         assert_eq!(item.slides[0].document.paragraphs[0].spans[0].style.size, Some(30.0));
         assert_eq!(state.live.as_ref().unwrap().item, *item);
-        state.undo_looks();
+        state.undo().unwrap();
         assert!(state.schedule[1].has_own_colors());
         assert!(state.live.as_ref().unwrap().item.has_own_colors());
 
         // Several changes are taken back one by one.
         let before = state.schedule.clone();
-        state.theme = 3;
-        state.use_theme_for_all();
+        state.use_theme_for_all(3);
         state.use_theme_colors(1);
         assert_eq!(state.undoable(), Some("theme colours"));
-        state.undo_looks();
+        state.undo().unwrap();
         assert_eq!(state.undoable(), Some("theme for all items"));
-        state.undo_looks();
-        assert_eq!((&state.schedule, state.undoable()), (&before, None));
+        state.undo().unwrap();
+        assert_eq!((&state.schedule, state.undoable()), (&before, Some("add Deck")));
     }
 
     #[test]
@@ -1794,7 +1830,7 @@ mod tests {
         let border = Border { width: 12.0, color: Some(0xffcc00) };
         state.themes[0] = Theme { size: 70.0, outline, border, ..state.themes[0].clone() };
         // Its own number among them does no harm.
-        state.copy_style(&[0, 3], false);
+        state.copy_style(0, &[0, 3], false);
         let copy = &state.themes[3];
         assert_eq!((copy.name.as_str(), copy.background), ("Paper", paper.background));
         assert_eq!((copy.size, copy.outline.width, copy.border.width), (70.0, 3.0, 12.0));
@@ -1803,7 +1839,7 @@ mod tests {
         assert_eq!(state.schedule[0].theme, *copy);
         assert_eq!(state.themes[1], Theme::presets()[1]);
 
-        state.copy_style(&[3], true);
+        state.copy_style(0, &[3], true);
         let copy = &state.themes[3];
         assert_eq!((copy.color, copy.outline_color(), copy.border_color()), (0xffffff, 0, 0xffcc00));
         assert_eq!((state.theme, copy.background), (0, paper.background));

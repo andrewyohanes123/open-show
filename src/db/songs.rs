@@ -1,6 +1,6 @@
 //! Song storage and search.
 
-use super::{Database, fts_query};
+use super::{Database, Table, fts_query};
 use crate::{import::ImportedSong, text::model::Document};
 use anyhow::Result;
 use rusqlite::{OptionalExtension, Row, Transaction, params};
@@ -74,31 +74,29 @@ impl Song {
 
 fn write_song(tx: &Transaction, song: &Song) -> Result<i64> {
     let id = match song.id {
-        Some(id) => {
-            tx.execute(
-                "UPDATE song SET title=?2, author=?3, copyright=?4, ccli=?5, songbook=?6,
-                 number=?7, source=?8, updated_at=CURRENT_TIMESTAMP WHERE id=?1",
-                params![
-                    id, song.title, song.author, song.copyright, song.ccli, song.songbook,
-                    song.number, song.source
-                ],
-            )?;
-            tx.execute("DELETE FROM song_section WHERE song_id=?1", [id])?;
-            tx.execute("DELETE FROM song_fts WHERE rowid=?1", [id])?;
-            id
-        }
-        None => {
-            tx.execute(
-                "INSERT INTO song (title, author, copyright, ccli, songbook, number, source)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                params![
-                    song.title, song.author, song.copyright, song.ccli, song.songbook,
-                    song.number, song.source
-                ],
-            )?;
-            tx.last_insert_rowid()
-        }
+        Some(id) => id,
+        None => Database::free_id(tx, Table::Song)?,
     };
+    // One that was deleted comes back under its old id.
+    tx.execute(
+        "INSERT INTO song (id, title, author, copyright, ccli, songbook, number, source)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+         ON CONFLICT (id) DO UPDATE SET title=excluded.title, author=excluded.author,
+         copyright=excluded.copyright, ccli=excluded.ccli, songbook=excluded.songbook,
+         number=excluded.number, source=excluded.source, updated_at=CURRENT_TIMESTAMP",
+        params![
+            id,
+            song.title,
+            song.author,
+            song.copyright,
+            song.ccli,
+            song.songbook,
+            song.number,
+            song.source
+        ],
+    )?;
+    tx.execute("DELETE FROM song_section WHERE song_id=?1", [id])?;
+    tx.execute("DELETE FROM song_fts WHERE rowid=?1", [id])?;
     for (position, section) in song.sections.iter().enumerate() {
         tx.execute(
             "INSERT INTO song_section (song_id, position, label, document)
@@ -202,7 +200,7 @@ impl Database {
     pub fn delete_song(&mut self, id: i64) -> Result<()> {
         let tx = self.conn.transaction()?;
         tx.execute("DELETE FROM song_fts WHERE rowid=?1", [id])?;
-        tx.execute("DELETE FROM song WHERE id=?1", [id])?;
+        Self::delete_row(&tx, Table::Song, id)?;
         tx.commit()?;
         Ok(())
     }
@@ -303,5 +301,30 @@ mod tests {
         assert_eq!(db.search_songs("river").unwrap().len(), 1);
         db.delete_song(river).unwrap();
         assert!(db.search_songs("harbour").unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_deleted_song_comes_back_whole_and_nothing_takes_its_id() {
+        let mut db = Database::in_memory().unwrap();
+        db.save_song(&sample("Evening", "a river in the valley")).unwrap();
+        let song = Song {
+            author: "Ana".into(),
+            copyright: "Public domain".into(),
+            ccli: "42".into(),
+            number: "KJ 2".into(),
+            ..sample("Harbour", "still water")
+        };
+        let id = db.save_song(&song).unwrap();
+        let song = db.song(id).unwrap().unwrap();
+        db.delete_song(id).unwrap();
+        assert_eq!(db.song(id).unwrap(), None);
+        // Schedules may still refer to the one that is gone.
+        let other = db.save_song(&sample("Other", "words")).unwrap();
+        assert_ne!(other, id);
+
+        assert_eq!(db.save_song(&song).unwrap(), id);
+        assert_eq!(db.song(id).unwrap(), Some(song));
+        assert_eq!(db.search_songs("still").unwrap()[0].id, id);
+        assert_eq!(db.all_songs().unwrap().len(), 3);
     }
 }

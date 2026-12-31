@@ -3,9 +3,9 @@
 
 use super::*;
 use gpui_kit::component::{
-    Icon, Side, Sizable,
+    Side, Sizable,
     button::{Button, ButtonVariants},
-    menu::{DropdownMenu, PopupMenuItem},
+    menu::DropdownMenu,
 };
 
 impl Shell {
@@ -79,21 +79,21 @@ impl Shell {
                         quiet(format!("{}  {label}", index + 1)).pt_1().text_xs(),
                     ),
                 };
-                tile
-                    .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
-                        window.focus(&this.focus, cx);
-                        let double = event.click_count() == 2;
-                        this.change(cx, |state| {
-                            state.on_live = live;
-                            let cue = if live { &mut state.live } else { &mut state.preview };
-                            if let Some(cue) = cue {
-                                cue.slide = index;
-                            }
-                            if double && !live {
-                                state.go_live();
-                            }
-                        })
-                    }))
+                tile.on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                    window.focus(&this.focus, cx);
+                    let double = event.click_count() == 2;
+                    this.change(cx, |state| {
+                        state.on_live = live;
+                        let cue = if live { &mut state.live } else { &mut state.preview };
+                        if let Some(cue) = cue {
+                            cue.slide = index;
+                        }
+                        if double && !live {
+                            state.go_live();
+                        }
+                    })
+                }))
+                .context_menu(Self::slide_menu(live, index, cx))
             })
         });
         let name = cue.map(|cue| cue.item.title.clone()).unwrap_or_default();
@@ -290,7 +290,7 @@ impl Shell {
             notices.push(if self.output_on {
                 notice("No screen is set up to show this", "Choose screens", Command::ShowScreens)
             } else {
-                notice("The output is off, so only you see this", "Turn on", Command::Output)
+                notice("The output is off, so only you see this", "Start", Command::Output)
             });
         }
         let studio = state.prefs.studio;
@@ -408,10 +408,6 @@ fn glyph_of(view: SlideView) -> &'static str {
         SlideView::Small => "grid-3x3",
         SlideView::List => "list",
     }
-}
-
-fn menu_icon(name: &'static str) -> Icon {
-    Icon::empty().path(format!("icons/{name}.svg"))
 }
 
 /// The first words of a slide, wherever on it they are.

@@ -4,6 +4,7 @@ mod alerts;
 mod bibles;
 mod chrome;
 mod home;
+mod menus;
 mod schedule_file;
 mod session;
 mod stages;
@@ -40,7 +41,7 @@ use crate::{
 use gpui_kit::{
     component::{
         input::{Input, InputEvent, InputState},
-        menu::AppMenuBar,
+        menu::{AppMenuBar, ContextMenuExt, PopupMenuItem},
         resizable::{
             ResizablePanelEvent, ResizableState, h_resizable, resizable_panel, v_resizable,
         },
@@ -53,6 +54,7 @@ use alerts::AlertTarget;
 use bibles::{BibleForm, Picked};
 use chrome::Jump;
 use home::{Home, OpenRecent};
+use menus::Doomed;
 use schedule_file::{Next, Saving};
 use std::{ops::Range, path::PathBuf};
 
@@ -135,8 +137,10 @@ enum Overlay {
     Bible(Box<BibleForm>),
     /// Asks before a Bible is removed.
     RemoveBible(Bible),
-    /// Themes that get the style of the current one, and whether its colours, too.
-    CopyStyle { chosen: Vec<usize>, colors: bool },
+    /// Themes that get the style of another one, and whether its colours, too.
+    CopyStyle { from: usize, chosen: Vec<usize>, colors: bool },
+    /// Asks before something is deleted from the library.
+    Delete(Doomed),
     /// Brightness, contrast and colour of a picture or video.
     Adjust { dialog: Entity<AdjustEditor>, _events: Subscription },
 }
@@ -182,6 +186,10 @@ pub struct Shell {
     /// What the wheel turned with Ctrl, until it is enough for another size.
     wheel: f32,
     schedule_scroll: (ScrollHandle, Option<usize>),
+    /// An item of a schedule, to be pasted into this one or another.
+    copied: Option<Item>,
+    /// The status, if it is about the last thing that was done.
+    note: Option<SharedString>,
     /// The entry before which something dragged over the schedule would land.
     landing: Option<usize>,
     song_scroll: UniformListScrollHandle,
@@ -364,6 +372,8 @@ impl Shell {
             strips: Default::default(),
             wheel: 0.0,
             schedule_scroll: Default::default(),
+            copied: None,
+            note: None,
             landing: None,
             song_scroll: UniformListScrollHandle::new(),
             verse_scroll: UniformListScrollHandle::new(),
@@ -622,22 +632,30 @@ impl Shell {
         }
     }
 
-    /// Prepares these passages as one item, if the translation has them all.
-    fn preview_scripture(&mut self, references: &[Reference], cx: &mut Context<Self>) -> bool {
+    /// These passages as one item, if the translation has them all. Otherwise
+    /// says why not.
+    fn scripture(&mut self, references: &[Reference], cx: &mut Context<Self>) -> Option<Item> {
         let chosen: Vec<Bible> = self
             .versions
             .iter()
             .filter_map(|id| self.bibles.iter().find(|bible| bible.id == *id).cloned())
             .collect();
         let item = self.state.read(cx).scripture_item(references, &chosen);
-        let Some(item) = self.report(item, cx) else { return false };
-        let Some(item) = item else {
+        let item = self.report(item, cx)?;
+        if item.is_none() {
             let missing = match references.len() {
                 1 => "That passage is not in this translation",
                 _ => "One of these passages is not in this translation",
             };
             self.status = Some(missing.into());
             cx.notify();
+        }
+        item
+    }
+
+    /// Prepares these passages as one item. Returns whether that was possible.
+    fn preview_scripture(&mut self, references: &[Reference], cx: &mut Context<Self>) -> bool {
+        let Some(item) = self.scripture(references, cx) else {
             return false;
         };
         self.state.update(cx, |state, cx| {
@@ -647,14 +665,24 @@ impl Shell {
         true
     }
 
-    fn preview_song(&mut self, id: i64, cx: &mut Context<Self>) {
+    /// Prepares a song. Returns whether that was possible.
+    fn preview_song(&mut self, id: i64, cx: &mut Context<Self>) -> bool {
         self.song = Some(id);
         let item = self.state.read(cx).song_item(id);
+        let Some(item) = self.report(item, cx) else {
+            return false;
+        };
+        self.state.update(cx, |state, cx| {
+            state.show(item);
+            cx.notify();
+        });
+        true
+    }
+
+    fn schedule_song(&mut self, id: i64, cx: &mut Context<Self>) {
+        let item = self.state.read(cx).song_item(id);
         if let Some(item) = self.report(item, cx) {
-            self.state.update(cx, |state, cx| {
-                state.show(item);
-                cx.notify();
-            });
+            self.add_to_schedule(item, cx);
         }
     }
 
@@ -711,6 +739,8 @@ impl Shell {
         let db = &self.state.read(cx).db;
         let (media, presentations) = (db.media(), db.presentations());
         if let Some(media) = self.report(media, cx) {
+            self.media_selected =
+                self.media_selected.filter(|id| media.iter().any(|entry| entry.id == *id));
             self.media = media;
         }
         if let Some(presentations) = self.report(presentations, cx) {
@@ -815,9 +845,9 @@ impl Shell {
             anyhow::ensure!(seconds >= 0.0 && seconds.is_finite(), "{text} is not a time");
             Ok(Some((seconds * 1000.0) as u64))
         };
-        let saved = read(&self.trim[0]).and_then(|start| {
-            let end = read(&self.trim[1])?;
-            self.state.read(cx).db.trim_media(id, start.unwrap_or(0), end)
+        let times = read(&self.trim[0]).and_then(|start| Ok((start, read(&self.trim[1])?)));
+        let saved = times.and_then(|(start, end)| {
+            self.keep(cx, |state| state.trim_media(id, start.unwrap_or(0), end))
         });
         if self.report(saved, cx).is_some() {
             self.status = Some("Trim saved".into());
@@ -828,7 +858,6 @@ impl Shell {
 
     fn adjust(&mut self, media: &Media, what: Adjusted, window: &mut Window, cx: &mut Context<Self>) {
         let dialog = cx.new(|cx| AdjustEditor::new(media, cx));
-        let path = media.path.clone();
         let events = cx.subscribe_in(&dialog, window, move |this, _, event, window, cx| {
             this.close_overlay(window, cx);
             let AdjustEvent::Done(adjust) = *event else { return };
@@ -837,9 +866,8 @@ impl Shell {
                     this.theme_editor.update(cx, |editor, cx| editor.adjust(adjust, cx))
                 }
                 Adjusted::Media(id) => {
-                    let saved = this.state.read(cx).db.adjust_media(id, adjust);
+                    let saved = this.keep(cx, |state| state.adjust_media(id, adjust));
                     if this.report(saved, cx).is_some() {
-                        this.change(cx, |state| state.adjust_media(&path, adjust));
                         this.load_media(cx);
                         this.select_media(id, window, cx);
                     }
@@ -849,9 +877,9 @@ impl Shell {
         self.open_overlay(Overlay::Adjust { dialog, _events: events }, window, cx);
     }
 
-    /// Puts the selected picture or video behind the text of the current theme.
-    fn use_as_background(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(id) = self.media_selected else { return };
+    /// Adds a theme like the current one with this picture or video behind the
+    /// text.
+    fn use_as_background(&mut self, id: i64, window: &mut Window, cx: &mut Context<Self>) {
         let entry = self.media.iter().find(|entry| entry.id == id);
         let Some(entry) = entry.filter(|entry| entry.media.kind != MediaKind::Audio).cloned() else {
             return;
@@ -869,13 +897,15 @@ impl Shell {
         .detach();
     }
 
-    fn use_as_logo(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let id = self.media_selected;
-        let entry = self.media.iter().find(|entry| Some(entry.id) == id);
-        let Some(path) = entry.map(|entry| entry.media.path.clone()) else { return };
+    fn use_as_logo(&mut self, id: i64, window: &mut Window, cx: &mut Context<Self>) {
+        let entry = self.media.iter().find(|entry| entry.id == id);
+        let Some(path) = entry.map(|entry| entry.media.path.clone()) else {
+            return;
+        };
         // Choosing the current logo again goes back to the built-in one.
         self.configure(window, cx, |state| {
-            state.logo = Some(path).filter(|path| state.logo.as_ref() != Some(path));
+            let logo = Some(path).filter(|path| state.logo.as_ref() != Some(path));
+            state.set_logo(logo);
         });
     }
 
@@ -933,7 +963,29 @@ impl Shell {
         self.sync_outputs(window, cx);
     }
 
-    fn change(&self, cx: &mut Context<Self>, change: impl FnOnce(&mut AppState)) {
+    /// Says in the status bar what was just done. The next change clears it, so
+    /// that it never seems to be about that one.
+    fn note(&mut self, text: impl Into<SharedString>, cx: &mut Context<Self>) {
+        self.status = Some(text.into());
+        self.note = self.status.clone();
+        cx.notify();
+    }
+
+    /// Changes something in the library.
+    fn keep<T>(
+        &mut self,
+        cx: &mut Context<Self>,
+        change: impl FnOnce(&mut AppState) -> anyhow::Result<T>,
+    ) -> anyhow::Result<T> {
+        let mut kept = None;
+        self.change(cx, |state| kept = Some(change(state)));
+        kept.expect("the change was just made")
+    }
+
+    fn change(&mut self, cx: &mut Context<Self>, change: impl FnOnce(&mut AppState)) {
+        if self.note.take().is_some_and(|note| self.status.as_ref() == Some(&note)) {
+            self.status = None;
+        }
         self.state.update(cx, |state, cx| {
             change(state);
             state.sync_live(cx);
@@ -982,26 +1034,20 @@ impl Shell {
     ) {
         match target {
             Target::Library => {
-                let saved = self.state.update(cx, |state, _| state.db.save_song(song));
+                let saved = self.keep(cx, |state| state.save_song(song));
                 if let Some(id) = self.report(saved, cx) {
                     self.find_songs(cx);
                     self.preview_song(id, cx);
                 }
             }
             Target::Schedule(index) => self.change(cx, |state| {
-                if let Some(entry) = state.schedule.get_mut(index) {
-                    *entry = entry.edited(song, slides, theme);
-                    // Live mode shows it only when it is selected again.
-                    if state.prefs.studio {
-                        state.select(index);
-                    } else {
-                        state.follow_theme();
-                    }
+                if let Some(entry) = state.schedule.get(index) {
+                    state.replace(index, entry.edited(song, slides, theme));
                 }
             }),
             Target::Presentation(id) => {
                 let item = Item::from_deck(&song.title, slides.to_vec(), theme);
-                let saved = self.state.read(cx).db.save_presentation(id, &item);
+                let saved = self.keep(cx, |state| state.save_presentation(id, &item));
                 if self.report(saved, cx).is_some() {
                     self.load_media(cx);
                     self.change(cx, |state| state.show(item));
@@ -1010,8 +1056,7 @@ impl Shell {
         }
     }
 
-    fn edit_library_song(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(id) = self.song else { return };
+    fn edit_library_song(&mut self, id: i64, window: &mut Window, cx: &mut Context<Self>) {
         let song = self.state.read(cx).db.song(id);
         if let Some(Some(song)) = self.report(song, cx) {
             let theme = self.state.read(cx).current_theme().clone();
@@ -1136,7 +1181,7 @@ impl Shell {
             return;
         };
         if cx.displays().len() > 1 {
-            self.status = Some("The output has a screen of its own; use Output instead".into());
+            self.status = Some("The output has a screen of its own; use Start instead".into());
             return;
         }
         // The window it may have here would only be in the way.
@@ -1262,7 +1307,7 @@ impl Shell {
                                 })))
                         })
                         .child(
-                            small(icon_button(("remove", index), "x", "Remove from the schedule", false))
+                            small(icon_button(("remove", index), "x", "Delete from the schedule", false))
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     cx.stop_propagation();
                                     this.change(cx, |state| state.remove(index))
@@ -1281,8 +1326,10 @@ impl Shell {
                 .when(landing == Some(count) && index + 1 == count, |this| {
                     this.child(landing_mark().bottom(px(-1.5)))
                 })
+                .context_menu(Self::entry_menu(index, cx))
         });
         div()
+            .id("schedule-panel")
             .size_full()
             .flex()
             .flex_col()
@@ -1313,6 +1360,7 @@ impl Shell {
                     .scrolls_down()
                     .follow(&self.schedule_scroll.0),
             )
+            .context_menu(Self::schedule_menu(cx))
     }
 
     /// Puts something before entry `index`, or at the end.
@@ -1440,22 +1488,20 @@ impl Shell {
                             .child(icon_button(("add-song", index), "plus", "Add to the schedule", false).on_click(
                                 cx.listener(move |this, _, _, cx| {
                                     cx.stop_propagation();
-                                    let item = this.state.read(cx).song_item(id);
-                                    if let Some(item) = this.report(item, cx) {
-                                        this.add_to_schedule(item, cx);
-                                    }
+                                    this.schedule_song(id, cx);
                                 }),
                             ))
                             .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
                                 window.focus(&this.focus, cx);
                                 this.preview_song(id, cx);
                                 match event.click_count() {
-                                    2 if studio => this.edit_library_song(window, cx),
+                                    2 if studio => this.edit_library_song(id, window, cx),
                                     2 => this.change(cx, AppState::go_live),
                                     _ => {}
                                 }
                             }))
-                            .on_drag(Dragged::Song(id, title), |dragged, _, _, cx| ghost(dragged, cx))
+                            .on_drag(Dragged::Song(id, title.clone()), |dragged, _, _, cx| ghost(dragged, cx))
+                            .context_menu(Self::song_menu(id, title, cx))
                     })
                     .collect::<Vec<_>>()
             }),
@@ -1478,7 +1524,11 @@ impl Shell {
                     .child(button("new-song", Some("plus"), "New song", false)
                         .on_click(Self::runs(Command::NewSong, cx)))
                     .child(button("edit-song", Some("pencil"), "Edit", false).on_click(
-                        cx.listener(|this, _, window, cx| this.edit_library_song(window, cx)),
+                        cx.listener(|this, _, window, cx| {
+                            if let Some(id) = this.song {
+                                this.edit_library_song(id, window, cx);
+                            }
+                        }),
                     ))
                     .child(button("import-songs", Some("file-down"), name("Import songs"), false)
                         .tooltip(|window, cx| {
@@ -1565,6 +1615,7 @@ impl Shell {
                         this.change(cx, AppState::go_live);
                     }
                 }))
+                .context_menu(Self::media_menu(id, cx))
         });
         div()
             .size_full()
@@ -1592,10 +1643,8 @@ impl Shell {
                             .on_click(cx.listener(|this, _, _, cx| this.schedule_preview(cx))))
                             .child(button("delete-media", Some("trash"), "Remove", false).on_click(
                                 cx.listener(|this, _, _, cx| {
-                                    if let Some(id) = this.media_selected.take() {
-                                        let deleted = this.state.read(cx).db.delete_media(id);
-                                        this.report(deleted, cx);
-                                        this.load_media(cx);
+                                    if let Some(id) = this.media_selected {
+                                        this.delete_media(id, cx);
                                     }
                                 }),
                             ))
@@ -1612,12 +1661,18 @@ impl Shell {
                     .when(visual, |this| {
                         this.child(button("background", Some("palette"), "Use as background", false)
                             .on_click(cx.listener(|this, _, window, cx| {
-                                this.use_as_background(window, cx)
+                                if let Some(id) = this.media_selected {
+                                    this.use_as_background(id, window, cx);
+                                }
                             })))
                     })
                     .when_some(as_logo, |this, on| {
                         this.child(button("use-logo", Some("church"), "Use as logo", on).on_click(
-                            cx.listener(|this, _, window, cx| this.use_as_logo(window, cx)),
+                            cx.listener(|this, _, window, cx| {
+                                if let Some(id) = this.media_selected {
+                                    this.use_as_logo(id, window, cx);
+                                }
+                            }),
                         ))
                     })
                     .when(timed, |this| {
@@ -1641,7 +1696,7 @@ impl Shell {
 
     fn presentation_list(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let tiles = self.presentations.iter().map(|(id, item)| {
-            let (id, shown) = (*id, item.clone());
+            let (id, shown, title) = (*id, item.clone(), item.title.clone());
             tile(("presentation", id as usize), "presentation", item, self.state.read(cx).ratio, false)
                 .child(
                     div()
@@ -1660,11 +1715,10 @@ impl Shell {
                                 this.edit_presentation(id, window, cx)
                             })))
                         .child(icon_button(("delete-deck", id as usize), "trash", "Delete", false)
-                            .on_click(cx.listener(move |this, _, _, cx| {
+                            .on_click(cx.listener(move |this, _, window, cx| {
                                 cx.stop_propagation();
-                                let deleted = this.state.read(cx).db.delete_presentation(id);
-                                this.report(deleted, cx);
-                                this.load_media(cx);
+                                let doomed = Doomed::Presentation(id, title.clone());
+                                this.open_overlay(Overlay::Delete(doomed), window, cx);
                             }))),
                 )
                 .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
@@ -1678,6 +1732,7 @@ impl Shell {
                         }
                     });
                 }))
+                .context_menu(Self::deck_menu(id, cx))
         });
         div()
             .size_full()
@@ -1707,6 +1762,7 @@ impl Shell {
                     window.focus(&this.focus, cx);
                     this.configure(window, cx, |state| state.choose_theme(index))
                 }))
+                .context_menu(Self::theme_menu(index, cx))
         });
         div()
             .size_full()

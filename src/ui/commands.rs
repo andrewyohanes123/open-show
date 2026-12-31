@@ -24,6 +24,7 @@ impl Scope {
     /// Key context of the main window; outputs that take the keyboard use it too.
     pub const MAIN: &str = "OpenShow";
     pub const EDITOR: &str = "SlideEditor";
+    const OUTSIDE_FIELDS: &str = "OpenShow && !Input";
 
     /// Two shortcuts may share a key only if they never work at once.
     fn overlaps(self, other: Self) -> bool {
@@ -32,7 +33,7 @@ impl Scope {
 
     fn context(self, key: &Keystroke) -> &'static str {
         match (self, types(key)) {
-            (Self::Main, true) => "OpenShow && !Input",
+            (Self::Main, true) => Self::OUTSIDE_FIELDS,
             (Self::Main, false) => Self::MAIN,
             (Self::Editor, true) => "SlideEditor && !Input && !RichEditor",
             (Self::Editor, false) => Self::EDITOR,
@@ -86,11 +87,11 @@ macro_rules! commands {
 commands! {
     "Live" {
         GoLive Main "go-live" "Go live" ["pagedown"]
-        ClearText Main "clear-text" "Clear text" ["ctrl-c"]
+        ClearText Main "clear-text" "Clear text" ["ctrl-shift-c"]
         Black Main "black" "Black screen" ["ctrl-b"]
         Logo Main "logo" "Show logo" ["ctrl-l"]
         SwapScreens Main "swap-screens" "Switch between output and controls" ["ctrl-space"]
-        Output Main "output" "Turn output on or off" []
+        Output Main "output" "Start or stop the output" []
         SwitchRatio Main "switch-ratio" "Switch between 16:9 and 4:3" []
         PauseClip Main "pause-clip" "Pause or play video" []
         SongCredits Main "song-credits" "Show song credits" []
@@ -113,11 +114,16 @@ commands! {
         ClearRecent Main "clear-recent" "Clear recent schedules" []
         SaveSchedule Main "save-schedule" "Save schedule" ["ctrl-s"]
         SaveScheduleAs Main "save-schedule-as" "Save schedule as…" []
-        EditItem Main "edit-item" "Edit selected item" []
-        RemoveItem Main "remove-item" "Remove selected item" ["ctrl-delete"]
+        EditItem Main "edit-item" "Edit selected item" ["ctrl-e"]
+        DuplicateItem Main "duplicate-item" "Duplicate selected item" ["ctrl-d"]
+        CutItem Main "cut-item" "Cut selected item" ["ctrl-x"]
+        CopyItem Main "copy-item" "Copy selected item" ["ctrl-c"]
+        PasteItem Main "paste-item" "Paste after the selected item" ["ctrl-v"]
+        RemoveItem Main "remove-item" "Delete selected item" ["ctrl-delete"]
         ThemeForAll Main "theme-for-all" "Use the current theme for all items" []
         ThemeColors Main "theme-colors" "Use the theme's colours in the selected item" []
-        UndoLook Main "undo-look" "Undo the last theme change of items" ["ctrl-z"]
+        UndoChange Main "undo-look" "Undo the last change" ["ctrl-z"]
+        RedoChange Main "redo-change" "Redo the last change" ["ctrl-y", "ctrl-shift-z"]
     }
     "Alerts" {
         Alerts Main "alerts" "Open alerts" ["ctrl-n"]
@@ -212,6 +218,30 @@ impl Command {
             Self::AlignRight => Box::new(editor::AlignRight),
             Self::AlignJustify => Box::new(editor::AlignJustify),
             _ => Box::new(Run(self)),
+        }
+    }
+
+    /// Whether a text field that has the keyboard is meant instead, even if
+    /// it has no use for the key right now.
+    fn leaves_fields_alone(self) -> bool {
+        use Command::*;
+        matches!(
+            self,
+            EditItem
+                | DuplicateItem
+                | CutItem
+                | CopyItem
+                | PasteItem
+                | RemoveItem
+                | UndoChange
+                | RedoChange
+        )
+    }
+
+    fn context(self, key: &Keystroke) -> &'static str {
+        match self.leaves_fields_alone() {
+            true => Scope::OUTSIDE_FIELDS,
+            false => self.scope().context(key),
         }
     }
 
@@ -357,7 +387,7 @@ fn bind(cx: &mut App) {
     for &command in Command::ALL {
         for key in keys.choices.keys(command) {
             let Some(stroke) = parse(&key) else { continue };
-            let context = command.scope().context(&stroke);
+            let context = command.context(&stroke);
             let context = KeyBindingContextPredicate::parse(context).expect("contexts are valid");
             let context = Some(context.into());
             let binding = KeyBinding::load(&key, command.action(), context, false, None, cx);
@@ -439,6 +469,20 @@ mod tests {
         for name in ["ctrl-b", "alt-f", "f5", "f12"] {
             assert!(!types(&key(name)), "{name}");
         }
+    }
+
+    #[test]
+    fn keys_of_the_schedule_mean_the_text_in_a_field() {
+        for command in [Command::CutItem, Command::CopyItem, Command::UndoChange] {
+            for name in command.standard_keys() {
+                assert!(command.context(&parse(name).unwrap()).contains("!Input"), "{name}");
+            }
+        }
+        // Whoever chose another key for something keeps it.
+        let saved = r#"{"logo":["ctrl-x"]}"#;
+        let choices = serde_json::from_str::<Choices>(saved).unwrap().checked();
+        assert_eq!(choices.keys(Command::Logo), ["ctrl-x"]);
+        assert!(choices.keys(Command::CutItem).is_empty());
     }
 
     #[test]

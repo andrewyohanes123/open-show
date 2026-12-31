@@ -88,6 +88,33 @@ pub struct Database {
     pub conn: Connection,
 }
 
+/// Those whose rows can be deleted and brought back.
+#[derive(Clone, Copy)]
+enum Table {
+    Song,
+    Media,
+    Presentation,
+}
+
+impl Table {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Song => "song",
+            Self::Media => "media",
+            Self::Presentation => "presentation",
+        }
+    }
+
+    /// The setting with the highest id that was deleted.
+    fn key(self) -> &'static str {
+        match self {
+            Self::Song => "last-song",
+            Self::Media => "last-media",
+            Self::Presentation => "last-presentation",
+        }
+    }
+}
+
 impl Database {
     pub fn open(path: &Path) -> Result<Self> {
         let conn = Connection::open(path)
@@ -107,6 +134,29 @@ impl Database {
         // 64 MB: with less room SQLite would lock the file half-way.
         database.conn.execute_batch("PRAGMA cache_size = -65536;")?;
         Ok(database)
+    }
+
+    /// An id for a new row that no other row of the table ever had. SQLite
+    /// itself would give that of the last one again once it is deleted, but
+    /// undo may bring that one back, and schedules may still refer to it.
+    fn free_id(conn: &Connection, table: Table) -> Result<i64> {
+        let (name, key) = (table.name(), table.key());
+        let last = format!(
+            "SELECT max(coalesce((SELECT max(id) FROM {name}), 0),
+                        coalesce((SELECT CAST(value AS INTEGER) FROM setting WHERE key=?1), 0))"
+        );
+        Ok(conn.query_row(&last, [key], |row| row.get::<_, i64>(0))? + 1)
+    }
+
+    /// Deletes a row and remembers its id for [`Self::free_id`].
+    fn delete_row(conn: &Connection, table: Table, id: i64) -> Result<()> {
+        conn.execute(&format!("DELETE FROM {} WHERE id=?1", table.name()), [id])?;
+        conn.execute(
+            "INSERT INTO setting (key, value) VALUES (?1, ?2) ON CONFLICT (key) DO UPDATE
+             SET value=max(CAST(value AS INTEGER), CAST(excluded.value AS INTEGER))",
+            (table.key(), id.to_string()),
+        )?;
+        Ok(())
     }
 
     /// Adds a line to the usage report. `false` means that the library is busy

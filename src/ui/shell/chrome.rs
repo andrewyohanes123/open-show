@@ -76,11 +76,15 @@ fn menus(appearance: Appearance, prefs: &Preferences) -> Vec<Menu> {
     file.items.insert(4, MenuItem::Submenu(home::recent_menu(&prefs.recent)));
     vec![
         file,
-        menu("Schedule", &[
-            &[NextItem, PreviousItem],
-            &[EditItem, RemoveItem],
-            &[ThemeForAll, ThemeColors, UndoLook],
-        ]),
+        menu(
+            "Schedule",
+            &[
+                &[NextItem, PreviousItem],
+                &[UndoChange, RedoChange],
+                &[EditItem, DuplicateItem, CutItem, CopyItem, PasteItem, RemoveItem],
+                &[ThemeForAll, ThemeColors],
+            ],
+        ),
         menu("Create", &[&[NewSong, NewPresentation, ThemesFromFiles], &[CopyStyle]]),
         menu("Live", &[
             &[GoLive],
@@ -162,17 +166,31 @@ impl Shell {
                     self.change(cx, |state| state.remove(index));
                 }
             }
-            ThemeForAll => self.use_theme_for_all(cx),
+            DuplicateItem => {
+                if let Some(index) = self.state.read(cx).selected() {
+                    self.duplicate_entry(index, cx);
+                }
+            }
+            CutItem => {
+                if let Some(index) = self.state.read(cx).selected() {
+                    self.cut_entry(index, cx);
+                }
+            }
+            CopyItem => {
+                if let Some(index) = self.state.read(cx).selected() {
+                    self.copy_entry(index, cx);
+                }
+            }
+            PasteItem => self.paste_entry(self.state.read(cx).selected(), cx),
+            ThemeForAll => self.use_theme_for_all(self.state.read(cx).theme, cx),
             ThemeColors => {
                 if let Some(index) = self.state.read(cx).selected() {
                     self.use_theme_colors(index, cx);
                 }
             }
-            UndoLook => self.undo_looks(cx),
-            CopyStyle => {
-                let dialog = Overlay::CopyStyle { chosen: Vec::new(), colors: true };
-                self.open_overlay(dialog, window, cx);
-            }
+            UndoChange => self.travel(true, window, cx),
+            RedoChange => self.travel(false, window, cx),
+            CopyStyle => self.open_copy_style(self.state.read(cx).theme, window, cx),
             Alerts => self.open_alerts(self.alert_target, window, cx),
             LiveMessage => self.open_alerts(AlertTarget::Live, window, cx),
             StageMessage => self.open_alerts(AlertTarget::Stage, window, cx),
@@ -402,6 +420,7 @@ impl Shell {
                 .children(key.map(|key| div().text_xs().text_color(rgb(ink)).child(key)))
                 .on_click(Self::runs(command, cx))
         };
+        let output = if on_output { ("circle-stop", "Stop") } else { ("play", "Start") };
         let ratios = Ratio::ALL.into_iter().enumerate().map(|(index, ratio)| {
             button(("screen-ratio", index), None, ratio.label(), state.ratio == ratio)
                 .tooltip(tip_of(format!("Show the slides in {} to the audience", ratio.label())))
@@ -433,7 +452,7 @@ impl Shell {
             .child(divider())
             .children(ratios)
             .child(divider())
-            .child(tool("monitor-play", "Output", Command::Output, on_output))
+            .child(tool(output.0, output.1, Command::Output, on_output))
     }
 
     pub(super) fn status_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -499,17 +518,17 @@ impl Shell {
                     .child(div().min_w_0().truncate().children(status))
                     .children(state.undoable().map(|name| {
                         div()
-                            .id("undo-look")
+                            .id("undo-change")
                             .flex()
                             .flex_none()
                             .items_center()
                             .gap_1()
                             .cursor_pointer()
                             .text_color(rgb(palette().accent))
-                            .tooltip(command_tip(Command::UndoLook, cx))
+                            .tooltip(command_tip(Command::UndoChange, cx))
                             .child(icon("undo-2").size_3().text_color(rgb(palette().accent)))
                             .child(format!("Undo {name}"))
-                            .on_click(Self::runs(Command::UndoLook, cx))
+                            .on_click(Self::runs(Command::UndoChange, cx))
                     })),
             )
             .children(playback_error.map(|error| {
@@ -548,9 +567,10 @@ impl Shell {
             Overlay::LeaveEditor(path) => self.leave_editor_dialog(path, cx).into_any_element(),
             Overlay::Bible(form) => self.bible_dialog(form, cx).into_any_element(),
             Overlay::RemoveBible(bible) => self.remove_bible_dialog(bible, cx).into_any_element(),
-            Overlay::CopyStyle { chosen, colors } => {
-                self.copy_style_dialog(chosen, *colors, cx).into_any_element()
+            Overlay::CopyStyle { from, chosen, colors } => {
+                self.copy_style_dialog(*from, chosen, *colors, cx).into_any_element()
             }
+            Overlay::Delete(doomed) => self.delete_dialog(doomed, cx).into_any_element(),
             Overlay::Adjust { dialog, .. } => dialog.clone().into_any_element(),
         })
     }

@@ -9,9 +9,9 @@ fn count(number: usize, one: &str) -> String {
 }
 
 impl Shell {
-    pub(super) fn use_theme_for_all(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn use_theme_for_all(&mut self, index: usize, cx: &mut Context<Self>) {
         let mut used = 0;
-        self.change(cx, |state| used = state.use_theme_for_all());
+        self.change(cx, |state| used = state.use_theme_for_all(index));
         let name = &self.state.read(cx).current_theme().name;
         self.status = Some(match used {
             0 => "Nothing in the schedule follows a theme yet".into(),
@@ -30,24 +30,29 @@ impl Shell {
         self.change(cx, |state| state.use_theme_colors(index));
     }
 
-    pub(super) fn undo_looks(&mut self, cx: &mut Context<Self>) {
-        self.status = Some(match self.state.read(cx).undoable() {
-            Some(name) => format!("Took back: {name}").into(),
-            None => "There is no theme change to undo".into(),
-        });
-        self.change(cx, AppState::undo_looks);
+    pub(super) fn open_copy_style(
+        &mut self,
+        from: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_overlay(
+            Overlay::CopyStyle { from, chosen: Vec::new(), colors: true },
+            window,
+            cx,
+        );
     }
 
     pub(super) fn copy_style_dialog(
         &self,
+        style: usize,
         chosen: &[usize],
         colors: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let state = self.state.read(cx);
-        let from = state.current_theme();
-        let others: Vec<usize> =
-            (0..state.themes.len()).filter(|index| *index != state.theme).collect();
+        let from = &state.themes[style];
+        let others: Vec<usize> = (0..state.themes.len()).filter(|index| *index != style).collect();
         let tiles = others.iter().map(|&index| {
             let (own, on) = (&state.themes[index], chosen.contains(&index));
             // Those that are chosen already show what they will look like.
@@ -113,8 +118,10 @@ impl Shell {
                         this.child(button("style-copy", None, label, true).on_click(cx.listener(
                             move |this, _, window, cx| {
                                 this.close_overlay(window, cx);
-                                this.configure(window, cx, |state| state.copy_style(&to, colors));
-                                let name = &this.state.read(cx).current_theme().name;
+                                this.configure(window, cx, |state| {
+                                    state.copy_style(style, &to, colors)
+                                });
+                                let name = &this.state.read(cx).themes[style].name;
                                 let themes = count(to.len(), "theme");
                                 this.status =
                                     Some(format!("Copied the style of “{name}” to {themes}").into());

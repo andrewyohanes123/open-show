@@ -5,8 +5,15 @@ use super::{
     commands::{self, Command},
     palette::palette,
 };
-pub use super::{scale::sized, scroll::{ScrollbarAxis, Scrolls, scrollbars}};
-use gpui_kit::{component::tooltip::Tooltip, prelude::*, *};
+pub use super::{
+    scale::sized,
+    scroll::{ScrollbarAxis, Scrolls, scrollbars},
+};
+use gpui_kit::{
+    component::{Icon, menu::PopupMenuItem, tooltip::Tooltip},
+    prelude::*,
+    *,
+};
 
 /// Height of the title bar.
 pub const TITLE_BAR: f32 = 34.0;
@@ -65,6 +72,31 @@ type BuildTip = Box<dyn Fn(&mut Window, &mut App) -> AnyView>;
 pub fn tip_of(text: impl Into<SharedString>) -> BuildTip {
     let text = text.into();
     Box::new(move |window, cx| Tooltip::new(text.clone()).build(window, cx))
+}
+
+pub fn menu_icon(name: &'static str) -> Icon {
+    Icon::empty().path(format!("icons/{name}.svg"))
+}
+
+/// Something to choose from a menu, done by `owner`.
+pub fn choice<T: 'static>(
+    owner: &Entity<T>,
+    glyph: &'static str,
+    label: impl Into<SharedString>,
+    act: impl Fn(&mut T, &mut Window, &mut Context<T>) + 'static,
+) -> PopupMenuItem {
+    plain_choice(owner, label, act).icon(menu_icon(glyph))
+}
+
+/// The same without an icon.
+pub fn plain_choice<T: 'static>(
+    owner: &Entity<T>,
+    label: impl Into<SharedString>,
+    act: impl Fn(&mut T, &mut Window, &mut Context<T>) + 'static,
+) -> PopupMenuItem {
+    let owner = owner.clone();
+    PopupMenuItem::new(label)
+        .on_click(move |_, window, cx| owner.update(cx, |owner, cx| act(owner, window, cx)))
 }
 
 /// What a command does and the key for it.

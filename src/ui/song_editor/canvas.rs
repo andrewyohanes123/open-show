@@ -157,6 +157,14 @@ impl SongEditor {
             cx.stop_propagation();
             return;
         }
+        if event.button == MouseButton::Right {
+            let spot = match self.spot(event.position, window, cx) {
+                Spot::Handle(_) | Spot::Border => self.selected,
+                Spot::Element(element) => Some(element),
+                Spot::Nothing => None,
+            };
+            return self.point_at(spot, window, cx);
+        }
         if event.button != MouseButton::Left {
             return;
         }
@@ -422,19 +430,9 @@ impl SongEditor {
             "delete" | "backspace" if plain => {
                 self.remove_object(window, cx);
             }
-            "c" | "x" if modifiers.control => {
-                if let Some(Element::Object(index)) = self.selected {
-                    self.copied = Some(self.slide().objects[index].clone());
-                    if name == "x" {
-                        self.remove_object(window, cx);
-                    }
-                }
-            }
-            "v" if modifiers.control => {
-                if let Some(object) = self.copied.clone() {
-                    self.add_copy(object, window, cx);
-                }
-            }
+            "c" if modifiers.control => self.copy_object(),
+            "x" if modifiers.control => self.cut_object(window, cx),
+            "v" if modifiers.control => self.paste_object(window, cx),
             _ => return,
         }
         cx.stop_propagation();
@@ -558,7 +556,8 @@ impl SongEditor {
                     })
                     .children(writing.map(|(_, frame)| place(frame).child(self.editor.clone())))
                     .child(marks.absolute().size_full())
-            });
+            })
+            .context_menu(Self::canvas_menu(cx));
         self.bars.show(&view, self.bounds);
         let slides = div().relative().flex().flex_col().flex_1().min_h_0().child(slides);
         let slides = slides.child(scrollbars(&self.bars, ScrollbarAxis::Both));

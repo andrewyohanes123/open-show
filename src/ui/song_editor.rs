@@ -2,6 +2,7 @@
 //! and a canvas that zooms.
 
 mod canvas;
+mod menus;
 mod toolbar;
 
 use super::{
@@ -33,6 +34,7 @@ use gpui_kit::{
         TitleBar,
         color_picker::{ColorPickerEvent, ColorPickerState},
         input::{Input, InputEvent, InputState, Textarea, TextareaState},
+        menu::ContextMenuExt,
         slider::{SliderEvent, SliderState, ValueMapping},
     },
     prelude::*,
@@ -951,6 +953,7 @@ impl SongEditor {
                         this.open_slide(index, window, cx)
                     }
                 }))
+                .context_menu(Self::slide_menu(index, cx))
         });
         let (noun, copy) = match self.deck {
             true => ("Slide", "Duplicate this slide"),

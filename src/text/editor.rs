@@ -435,6 +435,29 @@ impl RichEditor {
         }
     }
 
+    pub fn has_selection(&self) -> bool {
+        self.anchor != self.head
+    }
+
+    pub fn copy(&mut self, cx: &mut Context<Self>) {
+        if self.has_selection() {
+            cx.write_to_clipboard(ClipboardItem::new_string(self.selected_text()));
+        }
+    }
+
+    pub fn cut(&mut self, cx: &mut Context<Self>) {
+        if self.has_selection() {
+            self.copy(cx);
+            self.erase(true, cx);
+        }
+    }
+
+    pub fn paste(&mut self, cx: &mut Context<Self>) {
+        if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+            self.insert(self.selection(), &text, cx);
+        }
+    }
+
     fn selected_text(&self) -> String {
         let range = self.selection();
         let mut out = String::new();
@@ -826,22 +849,9 @@ impl Render for RichEditor {
             .on_action::<Indent>(cx.listener(|this, _, _, cx| this.indent(cx)))
             .on_action::<Outdent>(cx.listener(|this, _, _, cx| this.outdent(cx)))
             .on_action::<SplitSlide>(cx.listener(|_, _, _, cx| cx.emit(EditorEvent::Split)))
-            .on_action::<Copy>(cx.listener(|this, _, _, cx| {
-                if this.anchor != this.head {
-                    cx.write_to_clipboard(ClipboardItem::new_string(this.selected_text()));
-                }
-            }))
-            .on_action::<Cut>(cx.listener(|this, _, _, cx| {
-                if this.anchor != this.head {
-                    cx.write_to_clipboard(ClipboardItem::new_string(this.selected_text()));
-                    this.erase(true, cx);
-                }
-            }))
-            .on_action::<Paste>(cx.listener(|this, _, _, cx| {
-                if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
-                    this.insert(this.selection(), &text, cx);
-                }
-            }))
+            .on_action::<Copy>(cx.listener(|this, _, _, cx| this.copy(cx)))
+            .on_action::<Cut>(cx.listener(|this, _, _, cx| this.cut(cx)))
+            .on_action::<Paste>(cx.listener(|this, _, _, cx| this.paste(cx)))
             .on_action::<ToggleBold>(cx.listener(|this, _, _, cx| {
                 let on = this.defaults.weight_of(&this.current_style()) < SEMIBOLD;
                 this.update_style(cx, |style| style.set_bold(on))

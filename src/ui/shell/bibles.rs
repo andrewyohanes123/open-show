@@ -7,6 +7,7 @@ use crate::{
     import::bible_file::{self, BibleFile, language_code, language_name},
 };
 use anyhow::Context as _;
+use gpui_kit::component::menu::PopupMenu;
 
 /// How many missing parts are named one by one.
 const NAMED_GAPS: usize = 6;
@@ -434,6 +435,85 @@ impl Shell {
         dialog(format!("Remove {}?", bible.abbreviation), 460.0, content)
     }
 
+    fn bible_menu(
+        bible: Bible,
+        cx: &Context<Self>,
+    ) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + use<> {
+        let shell = cx.entity();
+        move |menu, _, _| {
+            // The one that came with the app could not be brought back.
+            if bible.is_bundled() {
+                return menu;
+            }
+            let (renamed, removed) = (bible.clone(), bible.clone());
+            menu.label(bible.abbreviation.clone())
+                .item(choice(&shell, "pencil", "Rename…", move |this: &mut Self, window, cx| {
+                    this.rename_bible(renamed.clone(), window, cx)
+                }))
+                .item(
+                    choice(&shell, "trash", "Remove…", move |this: &mut Self, window, cx| {
+                        this.open_overlay(Overlay::RemoveBible(removed.clone()), window, cx)
+                    })
+                    .danger(),
+                )
+        }
+    }
+
+    fn place_of(&self, verse: &Verse) -> String {
+        let version = self.versions.first();
+        let bible = version.and_then(|id| self.bibles.iter().find(|bible| bible.id == *id));
+        let language = bible.map_or("", |bible| bible.language.as_str());
+        format!("{} {}:{}", book_name(verse.book, language), verse.chapter, verse.verse)
+    }
+
+    /// For a verse, or for all that are picked if it is one of them.
+    fn verse_menu(
+        index: usize,
+        cx: &Context<Self>,
+    ) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + use<> {
+        let shell = cx.entity();
+        move |menu, _, cx| {
+            let this = shell.read(cx);
+            let rows = match this.picked.rows.contains(&index) {
+                true => this.picked.rows.clone(),
+                false => vec![index],
+            };
+            let verses: Vec<&Verse> = rows.iter().filter_map(|row| this.verses.get(*row)).collect();
+            let Some(first) = verses.first() else {
+                return menu;
+            };
+            let name = match verses.len() {
+                1 => this.place_of(first),
+                count => format!("{count} verses"),
+            };
+            let lines =
+                verses.iter().map(|verse| format!("{} {}", this.place_of(verse), verse.text));
+            let text = lines.collect::<Vec<_>>().join("\n");
+            let passages = passages_of(verses.iter().copied());
+            let shown = passages.clone();
+            menu.label(name)
+                .item(choice(&shell, "play", "Go live", move |this: &mut Self, _, cx| {
+                    if this.preview_scripture(&shown, cx) {
+                        this.change(cx, AppState::go_live);
+                    }
+                }))
+                .item(choice(
+                    &shell,
+                    "plus",
+                    "Add to the schedule",
+                    move |this: &mut Self, _, cx| {
+                        if let Some(item) = this.scripture(&passages, cx) {
+                            this.add_to_schedule(item, cx);
+                        }
+                    },
+                ))
+                .separator()
+                .item(choice(&shell, "copy", "Copy text", move |_: &mut Self, _, cx| {
+                    cx.write_to_clipboard(ClipboardItem::new_string(text.clone()))
+                }))
+        }
+    }
+
     fn preview_picked(&mut self, cx: &mut Context<Self>) -> bool {
         let verses = self.picked.rows.iter().filter_map(|row| self.verses.get(*row));
         let passages = passages_of(verses);
@@ -504,6 +584,7 @@ impl Shell {
                     this.remember_versions(cx);
                     this.find_verses(cx);
                 }))
+                .context_menu(Self::bible_menu(bible.clone(), cx))
         });
         let offers = OFFERS.iter().enumerate().filter_map(|(index, offer)| {
             if self.bibles.iter().any(|bible| bible.abbreviation == offer.abbreviation) {
@@ -585,6 +666,7 @@ impl Shell {
                                     this.change(cx, AppState::go_live);
                                 }
                             }))
+                            .context_menu(Self::verse_menu(index, cx))
                     })
                     .collect::<Vec<_>>()
             }),
